@@ -1,5 +1,5 @@
 #!/bin/bash
-# build.sh [OUT] : build engine-ds4 (DeepSeek V4 Flash on two P100) with nvcc. MODEL=v41: for DeepSeek V4.1 Flash. ARCH=sm_75 for tests on another card.
+# build.sh [OUT] : build engine-ds4 with nvcc. MODEL=v4 (default): DeepSeek V4 Flash on two P100; MODEL=v41: DeepSeek V4.1 Flash on three P100. ARCH=sm_75 for tests on another card.
 # The CPU's experts are AVX-512 VNNI code. On a machine without it they are left out and the cards compute everything; VNNI=1 / VNNI=0 builds for another machine.
 # Guarded like m5n's: no build under 12 GiB free RAM, and nvcc stops when MemAvailable falls under 6 GiB.
 set -u

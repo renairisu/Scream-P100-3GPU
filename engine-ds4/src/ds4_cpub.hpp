@@ -14,8 +14,8 @@
 namespace ds4 {
 
 struct BatchExpert {
-    const HalfFmt* f[2];      // the halves' formats
-    const uint8_t* half[2];   // card 0's and card 1's half
+    const HalfFmt* f[NC];      // the slices' formats
+    const uint8_t* half[NC];   // each card's slice
     const int* pick;          // its picks: token * 6 + place, rising
     int n;
 };

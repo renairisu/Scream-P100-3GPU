@@ -1,8 +1,9 @@
-// ds4.cu (22 Dec 2026): engine-ds4, our own engine for DeepSeek V4 Flash (284B, UD-Q2_K_XL) on two Tesla P100. Built on what q4e
-// (Qwen4) and m5n (Mistral 5 Nano) taught us: every layer runs on both cards, a card computes 32 of the 64 heads, 4 of the 8 output
-// groups, half of every feed-forward's hidden units and half of the output vocabulary; partial sums meet twice a layer (card 0's +
-// card 1's on both: the same bits). The experts (89 GB) live as one half a card in page-locked RAM and in the card's VRAM slots
-// under an LRU that takes the same decisions on both cards. Expert products run in FP16 pairs (m5n's trick), sums in FP32.
+// ds4.cu (22 Dec 2026): engine-ds4, our own engine for DeepSeek V4 Flash (284B, UD-Q2_K_XL) on two Tesla P100 and DeepSeek V4.1
+// Flash (552B) on three Tesla P100. Built on what q4e (Qwen4) and m5n (Mistral 5 Nano) taught us: every layer runs on every card, a
+// card computes its query heads (V4.1: 24 / 24 / 16 in 32 slots) and output groups (3 / 3 / 2 in 4 slots), its share of every
+// feed-forward's hidden units (V4.1: 768 of 2304) and of the output vocabulary (V4.1: 43104 / 43104 / 43072); partial sums meet twice
+// a layer and are added in card order, so every card holds the same bits. The experts live as one slice a card in page-locked RAM and
+// in the card's VRAM slots under an LRU that takes the same decisions on all cards. Expert products run in FP16 pairs, sums in FP32.
 //   ds4 --model V4.gguf --tokens tokens.bin [--dump DIR --names a,b] [--gen N] [--ctx C] [--win T] [--chunk TC] [--layers N] [--slots S]
 //       [--virtual] [--check] [--runs "tok=F dump=DIR names=a,b win=T chunk=C gen=N cpu=0|1 cpu_ms=X pcie_ms=X fill=K spec=T share=X cold=1 tail=N at=P; ..."]
 //   ds4 --serve --native V4.gguf [--max-context N] [--lookup K]     (ds4_serve.cuh)
@@ -214,6 +215,28 @@ static HQ4 make_q4(const GTensor& t, int r0, int nr) {
     return h;
 }
 
+// zero-pad a dense Q8 matrix: rows at the bottom (V4.1 head / output-group slots), columns on the right
+static HQ8 pad_q8_rows(HQ8 h, int add) {
+    if (add <= 0) return h;
+    const size_t nb_old = h.s.size(), nb_new = nb_old + (size_t) add * (h.cols / 32);
+    h.q.resize(h.q.size() + (size_t) add * h.cols, 0);
+    h.s.resize(nb_new, 0);
+    h.rows += add;
+    return h;
+}
+static HQ8 pad_q8_cols(HQ8 h, int add) {
+    if (add <= 0) return h;
+    const int nc = h.cols, nt = nc + add;
+    HQ8 o;
+    o.rows = h.rows, o.cols = nt;
+    o.q.assign((size_t) o.rows * nt, 0);
+    o.s.assign((size_t) o.rows * (nt / 32), 0);
+    for (int r = 0; r < o.rows; ++r) {
+        std::memcpy(o.q.data() + (size_t) r * nt, h.q.data() + (size_t) r * nc, (size_t) nc);
+        std::memcpy(o.s.data() + (size_t) r * (nt / 32), h.s.data() + (size_t) r * (nc / 32), (size_t) (nc / 32) * 2);
+    }
+    return o;
+}
 struct Layer {
     int ratio = 0, cw = 0;   // the compressor's ratio and width
     int cr = 0, crows = 0;   // the ratio of the blocks this layer makes (V4: every layer its own; V4.1: four layers make them, the others read theirs), its rings' rows
@@ -472,8 +495,9 @@ struct Card : Rows {
     static constexpr int NFILL = 32;
     cudaEvent_t ev_f[NFILL];                   // background copy i: ev_f[i % NFILL]
     long xk = 0;
-    unsigned long long* in = nullptr;   // a window's exchange: this card's inbox, XR slots of TW rows of tagged words
+    unsigned long long* in = nullptr;   // a window's exchange: NC source regions, XR slots of TW rows of tagged words
     unsigned xt = 0;                    // exchanges of windows so far
+    float* xrecv[2][NC] = {};           // fallback copy exchange: [slot][source card] T x N
     int ldS = 0, ldi = 0;
     // mapped host memory
     int* hsel = nullptr;
@@ -522,36 +546,70 @@ struct Barrier {   // the two cards' host threads
     }
 };
 
-// card 1's host thread: spins a few ms for the next job, then sleeps
-struct Second {
-    std::thread th;
-    std::mutex mu;
-    std::condition_variable cv;
-    std::atomic<int> state{0};   // 0 idle, 1 a job posted, 2 done, 3 quit
-    const std::function<void()>* job = nullptr;
-    Second() : th([this] { loop(); }) {}
-    ~Second() {
-        { std::lock_guard<std::mutex> l(mu); state = 3; }
-        cv.notify_one(), th.join();
+// cards 1 .. NC-1 on host threads that live as long as the program; card 0 runs on the caller's thread
+struct CardPool {
+    struct Worker {
+        std::thread th;
+        std::mutex mu;
+        std::condition_variable cv;
+        std::atomic<int> state{0};   // 0 idle, 1 a job posted, 2 done, 3 quit
+        int c = 0;
+        bool quit = false, started = false;
+    };
+    Worker w[NC];
+    const std::function<void(int)>* job = nullptr;
+    bool on = true;
+    CardPool() {
+        on = !(env_i("DS4_POOL", 1) == 0);
+        for (int c = 1; c < NC; ++c) w[c].c = c;
     }
-    void loop() {
+    void loop(Worker* W) {
         for (;;) {
-            for (int k = 0, v; (v = state.load(std::memory_order_acquire)) != 1; ++k) {
+            for (int k = 0, v; (v = W->state.load(std::memory_order_acquire)) != 1; ++k) {
                 if (v == 3) return;
                 if (k < 100000) { __builtin_ia32_pause(); continue; }
-                std::unique_lock<std::mutex> l(mu);
-                cv.wait(l, [&] { const int w = state.load(std::memory_order_acquire); return w == 1 || w == 3; });
+                std::unique_lock<std::mutex> l(W->mu);
+                W->cv.wait(l, [&] { const int x = W->state.load(std::memory_order_acquire); return x == 1 || x == 3; });
             }
-            (*job)();
-            state.store(2, std::memory_order_release);
+            (*job)(W->c);
+            W->state.store(2, std::memory_order_release);
         }
     }
-    void both(const std::function<void()>& other, const std::function<void()>& mine) {   // other() there, mine() here; back when both are done
-        { std::lock_guard<std::mutex> l(mu); job = &other, state.store(1, std::memory_order_release); }
-        cv.notify_one();
-        mine();
-        while (state.load(std::memory_order_acquire) != 2) __builtin_ia32_pause();
-        state.store(0, std::memory_order_release);
+    // f(c) on every card c = 1 .. NC-1 on its worker, f(0) here; back when all are done
+    void all(const std::function<void(int)>& f) {
+        if (!on) {
+            std::vector<std::thread> th;
+            for (int c = 1; c < NC; ++c) th.emplace_back([&, c]() { f(c); });
+            f(0);
+            for (auto& t : th) t.join();
+            return;
+        }
+        for (int c = 1; c < NC; ++c)
+            if (!w[c].started) w[c].th = std::thread([this, c]() { loop(&w[c]); }), w[c].started = true;
+        job = &f;
+        for (int c = 1; c < NC; ++c) {
+            {
+                std::lock_guard<std::mutex> l(w[c].mu);
+                w[c].state.store(1, std::memory_order_release);
+            }
+            w[c].cv.notify_one();
+        }
+        f(0);
+        for (int c = 1; c < NC; ++c)
+            while (w[c].state.load(std::memory_order_acquire) != 2) __builtin_ia32_pause();
+        for (int c = 1; c < NC; ++c) w[c].state.store(0, std::memory_order_release);
+    }
+    ~CardPool() {
+        for (int c = 1; c < NC; ++c) {
+            if (!w[c].started) continue;
+            {
+                std::lock_guard<std::mutex> l(w[c].mu);
+                w[c].state.store(3, std::memory_order_release);
+                w[c].quit = true;
+            }
+            w[c].cv.notify_one();
+            w[c].th.join();
+        }
     }
 };
 
@@ -582,6 +640,7 @@ struct Engine {
     float cpu_ms = 0.25f, pcie_ms = 0.36f;     // an expert on the CPU; a half over PCIe (both cards at once)
     int fill_max = env_i("DS4_FILL", 0);       // background copies a layer
     long nfill = 0;                            // background copies issued so far
+    std::atomic<long> fills[NC] = {};          // each card's background-copy events so far
     uint32_t wins = 0;                         // windows and passes of the draft head so far (their tags)
     uint32_t nwin = 0;                         // windows so far
     std::vector<Plan> plans;                   // [layer]
@@ -611,7 +670,7 @@ struct Engine {
     std::vector<std::string> dnames;
     std::vector<float> lrow;     // the last window's logits, [T][V] (dumps)
     int last_row = 0;            // the newest token's row in the cards' lg
-    Second second;
+    CardPool pool;
 
     static const std::string& with_mtp(const std::string& model) {   // DS4_MTP=mtp.gguf (tools/mtp_to_gguf.cpp; V4.1: tools/dspark_to_gguf.cpp): the draft head's tensors. V4.1: DS4_ENGRAM=its table's file
         std::string l;
@@ -724,7 +783,7 @@ struct Engine {
         size_t at = 0;
         for (int i : ord) {
             const size_t hb = cards[0].L[(size_t) (i / NE)].fmt.bytes;
-            if (at + 2 * hb > cut.back() + BL) at = (at + H - 1) / H * H, cut.push_back(at);
+            if (at + NC * hb > cut.back() + BL) at = (at + H - 1) / H * H, cut.push_back(at);
             for (auto& o : off) o[(size_t) i] = at, at += hb;
         }
         cut.push_back(at = (at + H - 1) / H * H);
@@ -790,6 +849,21 @@ struct Engine {
         }
         return f;
     }
+    CpuExpert cpu_expert(int il, int e, const float* x, float w, int t) const {
+        CpuExpert c{};
+        for (int d = 0; d < NC; ++d) c.f[d] = &cards[d].L[(size_t) il].fmt, c.half[d] = cards[d].half(il, e);
+        c.x = x, c.w = w, c.t = t;
+        return c;
+    }
+    BatchExpert batch_expert(int il, int e, const int* pick, int n) const {
+        BatchExpert b{};
+        for (int d = 0; d < NC; ++d) b.f[d] = &cards[d].L[(size_t) il].fmt, b.half[d] = cards[d].half(il, e);
+        b.pick = pick, b.n = n;
+        return b;
+    }
+    int vs[NC] = {}, vc[NC] = {};   // the output vocabulary's rows on each card
+    int vocab_start(int c) const { return vs[c]; }
+    int vocab_count(int c) const { return vc[c]; }
     void load() {
         const std::string k = V41 ? "deepseek41." : "deepseek4.";
         if (g.s("general.architecture") + "." != k) throw std::runtime_error("ds4: this is a " + g.s("general.architecture") + " model, this program runs " + k.substr(0, k.size() - 1) + " (build.sh)");
@@ -797,7 +871,22 @@ struct Engine {
         iters = (int) g.i(k + "hyper_connection.sinkhorn_iterations");
         eps = (float) g.f(k + "attention.layer_norm_rms_epsilon"), heps = (float) g.f(k + "hyper_connection.epsilon");
         escale = (float) g.f(k + "expert_weights_scale");
-        V = (int) g.t("output.weight").ne[1], VH = V / NC, ctx = a.ctx;
+        V = (int) g.t("output.weight").ne[1], ctx = a.ctx;
+        if (V41) {   // split the vocabulary by blocks of 32 rows, evenly (the real 129280: 43104, 43104, 43072)
+            const int vblk = (V + 31) / 32, base = vblk / NC, rem = vblk % NC;
+            int at = 0;
+            for (int c = 0; c < NC; ++c) {
+                const int nb = base + (c < rem ? 1 : 0);
+                vs[c] = at, vc[c] = c + 1 == NC ? V - at : nb * 32, at += vc[c];
+            }
+            VH = 0;
+            for (int c = 0; c < NC; ++c) VH = std::max(VH, vc[c]);
+        } else {
+            VH = V / NC;
+            for (int c = 0; c < NC; ++c) vs[c] = VH * c, vc[c] = VH;
+        }
+        auto vh_start = [&](int c) { return vs[c]; };
+        auto vh_count = [&](int c) { return vc[c]; };
         auto need = [&](const char* key, int64_t v) {
             if (g.i(k + key) != v) throw std::runtime_error("ds4: this engine is written for " + std::string(key) + " = " + std::to_string(v));
         };
@@ -874,6 +963,14 @@ struct Engine {
             if (t.type != q4e::G_F32) throw std::runtime_error("ds4: " + n + " is not F32");
             on(K);
             return K.up((const float*) t.data, t.nbytes / 4);
+        };
+        auto f32_pad = [&](Card& K, const GTensor& t, int off, int n, int total) {
+            if (t.type != q4e::G_F32) throw std::runtime_error("ds4: " + t.name + " is not F32");
+            if (off < 0 || n < 0 || off + n > t.nbytes / 4 || total < n) throw std::runtime_error("ds4: " + t.name + " slice");
+            std::vector<float> v((size_t) total, 0.f);
+            std::memcpy(v.data(), (const float*) t.data + off, (size_t) n * 4);
+            on(K);
+            return K.up(v.data(), v.size());
         };
         // the slot pools: one of the commonest half size, one of the largest for the rest
         std::map<size_t, int> sizes;
@@ -966,9 +1063,18 @@ struct Engine {
                 L.aw = K.up(aw);
                 if (ratio == R4) L.iqb = K.up(iqb);
 #endif
-                L.qb = K.up(make_dense({rows(bn(il, "attn_q_b.weight"), c)}));
-                L.oa = K.up(make_dense({rows(bn(il, "attn_output_a.weight"), c)}));
-                L.ob = K.up(make_dense({cols(bn(il, "attn_output_b.weight"), c)}));
+                if (V41) {
+                    HQ8 qb = make_q8({{&g.t(bn(il, "attn_q_b.weight")), (int) NH_START[c] * HD, (int) NH_COUNT[c] * HD, 0, QR}});
+                    L.qb = K.up(pad_q8_rows(qb, (NHC - NH_COUNT[c]) * HD));
+                    HQ8 oa = make_q8({{&g.t(bn(il, "attn_output_a.weight")), (int) OG_START[c] * ORK, (int) OG_COUNT[c] * ORK, 0, OAC}});
+                    L.oa = K.up(pad_q8_rows(oa, (OGC - OG_COUNT[c]) * ORK));
+                    HQ8 ob = make_q8({{&g.t(bn(il, "attn_output_b.weight")), 0, N, (int) OG_START[c] * ORK, (int) OG_COUNT[c] * ORK}});
+                    L.ob = K.up(pad_q8_cols(ob, (OGC - OG_COUNT[c]) * ORK));
+                } else {
+                    L.qb = K.up(make_dense({rows(bn(il, "attn_q_b.weight"), c)}));
+                    L.oa = K.up(make_dense({rows(bn(il, "attn_output_a.weight"), c)}));
+                    L.ob = K.up(make_dense({cols(bn(il, "attn_output_b.weight"), c)}));
+                }
                 L.sgu = K.up(make_dense({rows(bn(il, "ffn_gate_shexp.weight"), c), rows(bn(il, "ffn_up_shexp.weight"), c)}));
                 L.sdn = K.up(make_dense({cols(bn(il, "ffn_down_shexp.weight"), c)}));
                 L.afn = woven(K, bn(il, "hc_attn_fn.weight")), L.abase = f32(K, bn(il, "hc_attn_base.weight"));
@@ -976,7 +1082,8 @@ struct Engine {
                 L.ffn = woven(K, bn(il, "hc_ffn_fn.weight")), L.fbase = f32(K, bn(il, "hc_ffn_base.weight"));
                 L.fscale = f32(K, bn(il, "hc_ffn_scale.weight")), L.fnorm = f32(K, bn(il, "ffn_norm.weight"));
                 L.qn = f32(K, bn(il, "attn_q_a_norm.weight")), L.kn = f32(K, bn(il, "attn_kv_a_norm.weight"));
-                L.sink = f32(K, bn(il, "attn_sinks.weight")) + NHC * c;
+                if (V41) L.sink = f32_pad(K, g.t(bn(il, "attn_sinks.weight")), NH_START[c], NH_COUNT[c], NHC);
+                else L.sink = f32(K, bn(il, "attn_sinks.weight")) + NHC * c;
                 L.freq = K.up(L.ratio ? f1.data() : f0.data(), RD / 2);
 #ifndef DS41
                 if (ratio) L.ape = f32(K, bn(il, "attn_compressor_ape.weight")), L.cn = f32(K, bn(il, "attn_compressor_norm.weight"));
@@ -1034,7 +1141,9 @@ struct Engine {
 #ifdef DS41
             if (mtp) {
                 for (int j = 0; j < 3; ++j) K.dfc[j] = K.up(make_q8({Part{&g.t("dspark.fc.weight"), 0, N, N * j, N}})), K.dkv[j] = K.up(make_q8({full(bn(NM + j, "attn_kv.weight"))}));
-                K.dw2 = K.up(make_q8({rows("dspark.markov_w2.weight", K.c)})), K.den = f32(K, "dspark.enc.output_norm.weight"), K.don = f32(K, "dspark.output_norm.weight");
+                if (V41) K.dw2 = K.up(make_q8({{&g.t("dspark.markov_w2.weight"), vh_start(K.c), vh_count(K.c), 0, 256}}));
+                else K.dw2 = K.up(make_q8({rows("dspark.markov_w2.weight", K.c)}));
+                K.den = f32(K, "dspark.enc.output_norm.weight"), K.don = f32(K, "dspark.output_norm.weight");
                 K.dw1 = (float*) K.dalloc((size_t) K.dw2.cols * 4);
             }
 #else
@@ -1044,7 +1153,7 @@ struct Engine {
                 K.mfn = f32(K, bn(NM, "mtp_hc_fn.weight")), K.mbase = f32(K, bn(NM, "mtp_hc_base.weight")), K.mscale = f32(K, bn(NM, "mtp_hc_scale.weight"));
             }
 #endif
-            const Part po = rows("output.weight", K.c);
+            const Part po = V41 ? Part{&g.t("output.weight"), vh_start(K.c), vh_count(K.c), 0, N} : rows("output.weight", K.c);
             if (po.t->type == q4e::G_Q4_K && po.nc % 256 == 0 && env_i("DS4_OUT4", 1)) {
                 const HQ4 h = make_q4(*po.t, po.r0, po.nr);
                 K.out4.q = (uint4*) K.up(h.q.data(), h.q.size()), K.out4.s = (uint32_t*) K.up(h.s.data(), h.s.size()), K.out4.rows = h.rows, K.out4.cols = h.cols;
@@ -1060,9 +1169,9 @@ struct Engine {
         for (Card& K : cards) K.hat.assign((size_t) NL * NEMAX, nullptr);
         read_heat();
         // page-locked memory cannot be swapped out: more of it than there is takes the whole machine down, so a clear no instead
-        if (const double av = ram_available() - ram_cma(), leave = env_i("DS4_RAM_LEAVE_GB", 6) * 1e9; av > 0 && av < 2.0 * hbytes + leave) {
+        if (const double av = ram_available() - ram_cma(), leave = env_i("DS4_RAM_LEAVE_GB", 6) * 1e9; av > 0 && av < (double) NC * hbytes + leave) {
             char m[200];
-            std::snprintf(m, sizeof m, "ds4: the experts need %.1f GB of page-locked RAM and %.0f GB left free, only %.1f GB are available", 2 * hbytes / 1e9, leave / 1e9, av / 1e9);
+            std::snprintf(m, sizeof m, "ds4: the experts need %.1f GB of page-locked RAM and %.0f GB left free, only %.1f GB are available", (double) NC * hbytes / 1e9, leave / 1e9, av / 1e9);
             throw std::runtime_error(m);
         }
         if (!fast_ram()) for (Card& K : cards) {
@@ -1080,7 +1189,9 @@ struct Engine {
         double huge = 0;
         std::ifstream sm("/proc/self/smaps_rollup");
         for (std::string l; std::getline(sm, l);) if (l.rfind("AnonHugePages:", 0) == 0) huge = std::atof(l.c_str() + 14) * 1024;
-        std::fprintf(stderr, "ds4: %.1f GB page-locked in %d blocks in %.1f s, the slowest %.0f ms, %.1f GB in 2 MiB pages\n", 2 * hbytes / 1e9, (int) (cards[0].hblk.size() + cards[1].hblk.size()), now_s() - t1,
+        size_t nblk_all = 0;
+        for (const Card& K : cards) nblk_all += K.hblk.size();
+        std::fprintf(stderr, "ds4: %.1f GB page-locked in %d blocks in %.1f s, the slowest %.0f ms, %.1f GB in 2 MiB pages\n", (double) NC * hbytes / 1e9, (int) nblk_all, now_s() - t1,
                      slow * 1e3, huge / 1e9);
         std::unique_ptr<Hold> hold(new Hold(*this));
         auto pack = [&](Card& K, int il, int e, uint8_t* h) {
@@ -1167,9 +1278,9 @@ struct Engine {
         cpu_ms = std::getenv("DS4_CPU_MS") ? (float) std::atof(std::getenv("DS4_CPU_MS")) : (V41 ? 6.f : 2.2f) / (float) std::max(1, nt);
         plans.resize((size_t) NL);
         std::fprintf(stderr,
-                     "ds4: %d layers, %d experts, vocabulary %d, context %d%s; dense %.1f s, experts %.1f GB x 2 in %.1f s; %d + %d slots a card "
+                     "ds4: %d layers, %d experts, vocabulary %d, context %d%s; dense %.1f s, experts %.1f GB x %d in %.1f s; %d + %d slots a card "
                      "(%.1f %% of the experts), %.0f MiB on card 0%s%s\n",
-                     NM, NE, V, ctx, a.virt ? ", both halves on one card" : "", t1 - t0, hbytes / 1e9, now_s() - t1, n0, n1,
+                     NM, NE, V, ctx, a.virt ? ", all slices on one card" : "", t1 - t0, hbytes / 1e9, NC, now_s() - t1, n0, n1,
                      100.0 * (n0 + n1) / (NM * NE), cards[0].vram / 1048576.0, lent ? (", up to " + std::to_string(lent) + " of them lent to chunks").c_str() : "", mtp ? ("; the draft head with " + std::to_string(nm) + " slots").c_str() : "");
     }
     // copies between the cards: straight where the machine lets them (a copy each way must arrive: with an IOMMU in between peer writes
@@ -1178,41 +1289,52 @@ struct Engine {
         const int n = 1 << 20;
         const char* x = std::getenv("DS4_P2P");
         p2p = !(x && std::atoi(x) == 0);
-        for (int c = 0; c < NC && p2p; ++c) {
-            int can = 0;
-            CK(cudaDeviceCanAccessPeer(&can, c, 1 - c));
-            CK(cudaSetDevice(c));
-            if (!can || cudaDeviceEnablePeerAccess(1 - c, 0) != cudaSuccess) cudaGetLastError(), p2p = false;
-        }
+        for (int c = 0; c < NC && p2p; ++c)
+            for (int d = 0; d < NC && p2p; ++d) {
+                if (d == c) continue;
+                int can = 0;
+                CK(cudaDeviceCanAccessPeer(&can, c, d));
+                CK(cudaSetDevice(c));
+                if (!can || cudaDeviceEnablePeerAccess(d, 0) != cudaSuccess) cudaGetLastError(), p2p = false;
+            }
         for (;;) {
             bool ok = true;
             double t = 0;
+            int pairs = 0;
             unsigned* d[NC];
             for (int c = 0; c < NC; ++c) CK(cudaSetDevice(c)), CK(cudaMalloc((void**) &d[c], (size_t) n * 8));
-            for (int c = 0; c < NC; ++c) {
-                std::vector<unsigned> h((size_t) n), b((size_t) n);
-                for (int i = 0; i < n; ++i) h[(size_t) i] = (unsigned) i * 2654435761u + (unsigned) c + 1u;
-                CK(cudaSetDevice(1 - c));
-                CK(cudaMemset(d[1 - c] + n, 0, (size_t) n * 4)), CK(cudaDeviceSynchronize());
-                CK(cudaSetDevice(c));
-                CK(cudaMemcpy(d[c], h.data(), (size_t) n * 4, cudaMemcpyHostToDevice)), CK(cudaDeviceSynchronize());
-                const double t0 = now_s();
-                CK(cudaMemcpyPeerAsync(d[1 - c] + n, 1 - c, d[c], c, (size_t) n * 4, cards[c].s));
-                CK(cudaStreamSynchronize(cards[c].s));
-                t += now_s() - t0;
-                CK(cudaSetDevice(1 - c));
-                CK(cudaMemcpy(b.data(), d[1 - c] + n, (size_t) n * 4, cudaMemcpyDeviceToHost));
-                ok = ok && h == b;
-            }
+            for (int c = 0; c < NC; ++c)
+                for (int e = 0; e < NC; ++e) {
+                    if (e == c) continue;
+                    ++pairs;
+                    std::vector<unsigned> h((size_t) n), b((size_t) n);
+                    for (int i = 0; i < n; ++i) h[(size_t) i] = (unsigned) i * 2654435761u + (unsigned) c + 1u;
+                    CK(cudaSetDevice(e));
+                    CK(cudaMemset(d[e] + n, 0, (size_t) n * 4)), CK(cudaDeviceSynchronize());
+                    CK(cudaSetDevice(c));
+                    CK(cudaMemcpy(d[c], h.data(), (size_t) n * 4, cudaMemcpyHostToDevice)), CK(cudaDeviceSynchronize());
+                    const double t0 = now_s();
+                    CK(cudaMemcpyPeerAsync(d[e] + n, e, d[c], c, (size_t) n * 4, cards[c].s));
+                    CK(cudaStreamSynchronize(cards[c].s));
+                    t += now_s() - t0;
+                    CK(cudaSetDevice(e));
+                    CK(cudaMemcpy(b.data(), d[e] + n, (size_t) n * 4, cudaMemcpyDeviceToHost));
+                    ok = ok && h == b;
+                }
             for (int c = 0; c < NC; ++c) CK(cudaSetDevice(c)), CK(cudaFree(d[c]));
             if (ok) {
-                std::fprintf(stderr, "ds4: copies between the cards %s, %.1f GB/s\n", p2p ? "card to card" : "through host memory", 2.0 * n * 4 / t / 1e9);
+                std::fprintf(stderr, "ds4: copies between the cards %s, %.1f GB/s\n", p2p ? "card to card" : "through host memory",
+                             (double) pairs * n * 4 / t / 1e9);
                 far = !p2p;
                 return;
             }
             if (!p2p) throw std::runtime_error("ds4: copies between the cards do not arrive");
             p2p = false;
-            for (int c = 0; c < NC; ++c) CK(cudaSetDevice(c)), cudaDeviceDisablePeerAccess(1 - c), cudaGetLastError();
+            for (int c = 0; c < NC; ++c) {
+                CK(cudaSetDevice(c));
+                for (int e = 0; e < NC; ++e) if (e != c) cudaDeviceDisablePeerAccess(e);
+                cudaGetLastError();
+            }
         }
     }
     // The windows' exchange. Without peer access a card's words must reach the other one through RAM while that one waits for them; if they do
@@ -1220,21 +1342,24 @@ struct Engine {
     void inboxes() {
         if (far) {
             const int n = XR << 13;
-            for (int c = 0; c < NC && far; ++c) {   // card c's words
-                Card &K = cards[c], &O = cards[1 - c];
-                const unsigned long long base = 0x9e3779b97f4a7c15ull * (unsigned long long) (c + 1);
-                int bad = 0, *b;
-                CK(cudaSetDevice(O.dev)), CK(cudaMalloc((void**) &b, 4)), CK(cudaMemset(b, 0, 4)), CK(cudaDeviceSynchronize());
-                k_probe_get<<<16, 256, 0, O.s>>>(O.in, n, base, b);
-                CK(cudaGetLastError());
-                CK(cudaSetDevice(K.dev));
-                k_probe_put<<<16, 256, 0, K.s>>>(O.in, n, base);
-                CK(cudaGetLastError()), CK(cudaStreamSynchronize(K.s));
-                CK(cudaSetDevice(O.dev));
-                CK(cudaMemcpyAsync(&bad, b, 4, cudaMemcpyDeviceToHost, O.s)), CK(cudaStreamSynchronize(O.s)), CK(cudaFree(b));
-                std::memset(O.in, 0, (size_t) XR << 16);
-                far = bad == 0;
-            }
+            for (int c = 0; c < NC && far; ++c)
+                for (int e = 0; e < NC && far; ++e) {
+                    if (e == c) continue;
+                    Card &K = cards[c], &O = cards[e];
+                    unsigned long long* dst = O.in + (size_t) c * XR * 8192;
+                    const unsigned long long base = 0x9e3779b97f4a7c15ull * (unsigned long long) (c * NC + e + 1);
+                    int bad = 0, *b;
+                    CK(cudaSetDevice(O.dev)), CK(cudaMalloc((void**) &b, 4)), CK(cudaMemset(b, 0, 4)), CK(cudaDeviceSynchronize());
+                    k_probe_get<<<16, 256, 0, O.s>>>(dst, n, base, b);
+                    CK(cudaGetLastError());
+                    CK(cudaSetDevice(K.dev));
+                    k_probe_put<<<16, 256, 0, K.s>>>(dst, n, base);
+                    CK(cudaGetLastError()), CK(cudaStreamSynchronize(K.s));
+                    CK(cudaSetDevice(O.dev));
+                    CK(cudaMemcpyAsync(&bad, b, 4, cudaMemcpyDeviceToHost, O.s)), CK(cudaStreamSynchronize(O.s)), CK(cudaFree(b));
+                    std::memset(dst, 0, (size_t) XR << 16);
+                    far = bad == 0;
+                }
             if (!far) std::fprintf(stderr, "ds4: words stored in host memory do not reach the other card\n");
         }
         std::fprintf(stderr, "ds4: the windows' exchange: %s\n", !words() ? "copies by the driver" : p2p ? "words, card to card" : "words, through page-locked RAM");
@@ -1538,12 +1663,16 @@ struct Engine {
 #endif
         }
         void* in = nullptr;
-        if (far) CK(cudaHostAlloc(&in, (size_t) (XR + 1) << 16, cudaHostAllocPortable | cudaHostAllocMapped));
-        else in = K.dalloc((size_t) (XR + 1) << 16);
-        K.in = (unsigned long long*) (((uintptr_t) in + 0xffff) & ~(uintptr_t) 0xffff);   // each exchange's rows in a page of 64 KiB
+        const size_t inbox_b = (size_t) (NC * XR + 1) << 16;
+        if (far) CK(cudaHostAlloc(&in, inbox_b, cudaHostAllocPortable | cudaHostAllocMapped));
+        else in = K.dalloc(inbox_b);
+        K.in = (unsigned long long*) (((uintptr_t) in + 0xffff) & ~(uintptr_t) 0xffff);   // NC source regions, each XR pages of 64 KiB
         static_assert(TW * N / 2 * 8 <= 65536, "an exchange must fit a page");
-        if (far) std::memset(K.in, 0, (size_t) XR << 16);
-        else CK(cudaMemset(K.in, 0, (size_t) XR << 16));
+        if (far) std::memset(K.in, 0, (size_t) NC * XR << 16);
+        else CK(cudaMemset(K.in, 0, (size_t) NC * XR << 16));
+        for (int b = 0; b < 2; ++b)
+            for (int d = 0; d < NC; ++d)
+                if (d != K.c) K.xrecv[b][d] = f((size_t) TW * N);
         for (auto& w : K.hcg) w = (unsigned long long*) K.dalloc((size_t) TW * HcG * 8), CK(cudaMemset(w, 0, (size_t) TW * HcG * 8));
         if (P.TC && K.c == 0) {
             const size_t n = (size_t) (phn = std::min(P.TC, spec_min));
@@ -1564,7 +1693,7 @@ struct Engine {
         R.xh = (__half*) get(T * N * 2);
         R.ay = f(T * N), R.qr = f(T * QR), R.q = f(A * NHC * HD), R.iq = f((size_t) AI * IH * ID), R.iw = f(T * IH);
         R.score = f((size_t) AI * (size_t) K.ldi), R.S = f(A * NHC * (size_t) K.ldS), R.ao = f(A * NHC * HD), R.lo = f(A * OGC * ORK);
-        R.part = f(T * N), R.recv[0] = f(T * N), R.recv[1] = f(T * N), R.logit = f(T * NE), R.wsel = f(T * TK);
+        R.part = f(T * N), R.recv[0] = f((size_t) T * N + 16 * T), R.recv[1] = f((size_t) T * N + 16 * T), R.logit = f(T * NE), R.wsel = f(T * TK);
         R.gu = f(T * 2 * FEC), R.sh = f(T * FEC);
         R.sel = (int*) get(T * TK * 4), R.list = (int*) get(T * ITOP * 4);
         R.cand = (unsigned*) get((ctx / RMIN >= TKMIN ? (size_t) AI : 1) * 2 * TKC * 4);
@@ -1715,7 +1844,7 @@ struct Engine {
         auto at = [&](long t) { return (int) ((p0 + t + 64) / 128 * 128 - p0); };
         plain = a.check;
         for (auto& n : dnames) plain |= n != "none";
-        two = T >= split_min && T >= 1024 && !plain, sl.clear();
+        two = !V41 && T >= split_min && T >= 1024 && !plain, sl.clear();
         for (int i = 0; i < ns; ++i) {
             const int a = i ? at((long) T * i / ns) : 0, b = i + 1 < ns ? at((long) T * (i + 1) / ns) : T;
             sl.push_back({a, two ? at((a + b) / 2) : b, b});
@@ -1752,18 +1881,18 @@ struct Engine {
     }
     // to the same place on the other card, behind what K.s has so far (px waits for ev_p)
     void after(Card& K, cudaStream_t s) { CK(cudaEventRecord(K.pf.ev_p, K.s)), CK(cudaStreamWaitEvent(s, K.pf.ev_p, 0)); }
-    void send(Card& K, const void* mine, void* theirs, size_t bytes) {
+    void send_to(Card& K, const Card& O, const void* mine, void* theirs, size_t bytes) {
         if (!bytes) return;
-        const Card& O = cards[1 - K.c];
         if (O.dev == K.dev) CK(cudaMemcpyAsync(theirs, mine, bytes, cudaMemcpyDeviceToDevice, K.pf.px));
         else CK(cudaMemcpyPeerAsync(theirs, O.dev, mine, K.dev, bytes, K.pf.px));
     }
+    void send(Card& K, const void* mine, void* theirs, size_t bytes) { send_to(K, cards[K.c == 0 ? 1 : 0], mine, theirs, bytes); }
     static constexpr int ANY = 0x7fffffff;
     static Ring in_chunk(int before, int p0) { return {before - p0, ANY}; }   // position -> row of a chunk's buffer that begins with the rows before it
     // a slice's inputs, q_a, kv, and the compressors' rows
     void pf_front(Card& K, int il, int i, int T, int p0) {
         Pf& P = K.pf;
-        Card& O = cards[1 - K.c];
+        Card& O = cards[K.c == 0 ? 1 : 0];
         Layer& L = K.L[(size_t) il];
         const Span o = own(K.c, i, lo_in(il));
         const size_t t = (size_t) o.a;
@@ -1822,7 +1951,7 @@ struct Engine {
     // the compressed blocks that end in this card's tokens
     void pf_blocks(Card& K, int il, int i, int p0) {
         Pf& P = K.pf;
-        Card& O = cards[1 - K.c];
+        Card& O = cards[K.c == 0 ? 1 : 0];
         Layer& L = K.L[(size_t) il];
         const Span o = own(K.c, i, lo_in(il));
         const Ring c1 = in_chunk(R128, p0);
@@ -1862,7 +1991,7 @@ struct Engine {
         const Ring r1 = in_chunk(WIN, p0), c1 = in_chunk(R128, p0), c0{0, crows - 1};
         lane(K, ns - 1);   // (its attention follows there, and with it all that the next layer waits for)
         for (int i = std::max(0, ns - 2); i < ns; ++i) CK(cudaStreamWaitEvent(K.s, P.ev_f[i], 0));
-        if (two) CK(cudaStreamWaitEvent(K.s, cards[1 - K.c].pf.ev_q[ns - 1], 0));
+        if (two) CK(cudaStreamWaitEvent(K.s, cards[K.c == 0 ? 1 : 0].pf.ev_q[ns - 1], 0));
         rows_cp(K, P.raw, r1, L.raw, Ring{0, 2 * WIN - 1}, p0 + T - kr, kr, HD / 2);
         if (L.cr) rows_cp(K, P.ck, c1, L.ck, c0, p0 + T - k, k, L.cw), rows_cp(K, P.cs, c1, L.cs, c0, p0 + T - k, k, L.cw);
         if (L.ratio == R4) rows_cp(K, P.ik, c1, L.ik, c0, p0 + T - k, k, 2 * ID), rows_cp(K, P.is, c1, L.is, c0, p0 + T - k, k, 2 * ID);
@@ -1882,7 +2011,7 @@ struct Engine {
 #endif
     void pf_lists(Card& K, int il, int i, int p0) {
         Pf& P = K.pf;
-        Card& O = cards[1 - K.c];
+        Card& O = cards[K.c == 0 ? 1 : 0];
         Layer& L = K.L[(size_t) il];
         const Span o = own(K.c, i, lo_[(size_t) il]);
         if (i) CK(cudaStreamWaitEvent(K.s, P.ev_f[i - 1], 0));
@@ -1914,7 +2043,7 @@ struct Engine {
     }
     void pf_attend(Card& K, int il, int i, int p0) {
         Pf& P = K.pf;
-        Card& O = cards[1 - K.c];
+        Card& O = cards[K.c == 0 ? 1 : 0];
         Layer& L = K.L[(size_t) il];
         const int t0 = std::max(sl[(size_t) i].a, lo_[(size_t) il]), n = sl[(size_t) i].b - t0, pe = p0 + t0 + n, nc = L.ratio ? pe / L.ratio : 0;
         const Keys Y{P.raw, in_chunk(WIN, p0), L.comp, K.list, L.ratio, listed(L)};
@@ -1958,7 +2087,8 @@ struct Engine {
     void plan_jobs(int T) {
         jobs_.clear();
         if (!cpub || pf_share <= 0 || T < spec_min) return;
-        const int ns = (int) sl.size(), nj = std::min({ns, 2, (T + job_max - 1) / job_max});
+        const int ns = (int) sl.size(), nj = plain ? 1 : std::min({ns, 2, (T + job_max - 1) / job_max});
+        if (!nj) return;
         for (int k = 0; k < nj; ++k) jobs_.push_back({ns * k / nj, ns * (k + 1) / nj});
     }
     int job_of(int i) const {
@@ -2043,7 +2173,7 @@ struct Engine {
             S.before.push_back(nr);
         }
         BatchJob j;
-        for (int e : ex) j.e.push_back({{&cards[0].L[(size_t) il].fmt, &cards[1].L[(size_t) il].fmt}, {cards[0].half(il, e), cards[1].half(il, e)}, S.pick.data() + at[(size_t) e], cnt[(size_t) e]});
+        for (int e : ex) j.e.push_back(batch_expert(il, e, S.pick.data() + at[(size_t) e], cnt[(size_t) e]));
         j.x = S.x, j.xs = S.xs, j.w = S.w, j.row = S.row, j.nrow = nr, j.y = S.y;
         for (int c = 0; c < (two ? NC : 1); ++c) ready(cards[c].pf.ev_x[k]);
         for (cudaEvent_t e : S.ev_u) ready(e);
@@ -2069,6 +2199,23 @@ struct Engine {
     static constexpr size_t PROW = N * 2 + 16;   // bytes a token (a slice may begin at any token: aligned for all of them)
     void send_part(Card& K, int b, int i, int il) {
         Pf& P = K.pf;
+        if (!two) {
+            const Span o = own(K.c, i, lo_[(size_t) il]);
+            const size_t t = (size_t) o.a, n = (size_t) (o.b - o.a);
+            if (!n) return CK(cudaEventRecord(P.ev_h[b][i], P.px));
+            uint8_t* mine = (uint8_t*) P.emb + t * PROW;   // (the embeddings are read by now)
+            CK(cudaStreamWaitEvent(K.s, P.ev_h[1 - b][i], 0));   // the last rows here have left
+            k_rows_half<0><<<(unsigned) n, 256, 0, K.s>>>(K.part + t * N, N, N, (__half*) mine, (float*) (mine + n * N * 2));
+            after(K, P.px);
+            const size_t Tchunk = (size_t) sl.back().b;
+            for (int d = 0; d < NC; ++d) {
+                if (d == K.c) continue;
+                const int slot = K.c < d ? K.c : K.c - 1;
+                send_to(K, cards[d], mine, (uint8_t*) cards[d].recv[b] + ((size_t) slot * Tchunk + t) * PROW, n * PROW);
+            }
+            CK(cudaEventRecord(P.ev_h[b][i], P.px));
+            return;
+        }
         const Span o = own(1 - K.c, i, lo_[(size_t) il]);
         const size_t t = (size_t) o.a, n = (size_t) (o.b - o.a);
         if (!n) return CK(cudaEventRecord(P.ev_h[b][i], P.px));
@@ -2076,7 +2223,7 @@ struct Engine {
         CK(cudaStreamWaitEvent(K.s, P.ev_h[1 - b][i], 0));   // the last rows here have left
         k_rows_half<0><<<(unsigned) n, 256, 0, K.s>>>(K.part + t * N, N, N, (__half*) mine, (float*) (mine + n * N * 2));
         after(K, P.px);
-        send(K, mine, (uint8_t*) cards[1 - K.c].recv[b] + t * PROW, n * PROW);
+        send(K, mine, (uint8_t*) cards[K.c == 0 ? 1 : 0].recv[b] + t * PROW, n * PROW);
         CK(cudaEventRecord(P.ev_h[b][i], P.px));
     }
     // job k's sums on their way to this card's buffer, all slices' at once: the first slice waits for its own, the others' come while the ones before are joined
@@ -2121,12 +2268,28 @@ struct Engine {
             K.mark("wait: its sums");
         }
         if (!n) return;
-        CK(cudaStreamWaitEvent(K.s, cards[1 - K.c].pf.ev_h[b][i], 0));
-        K.mark("wait: parts");
-        const uint8_t *mine = (uint8_t*) P.emb + t * PROW, *other = (uint8_t*) K.recv[b] + t * PROW, *h0 = K.c ? other : mine, *h1 = K.c ? mine : other;
-        if (two) k_join_own<<<(unsigned) n, BN, 0, K.s>>>(K.part + t * N, (const __half*) other, (const float*) (other + n * N * 2), y, r1 > r0 ? row : nullptr, r0, K.st + t * HC * N, K.hw + t * HWN, K.rs + t, eps);
-        else k_join_half<<<(unsigned) n, BN, 0, K.s>>>((const __half*) h0, (const float*) (h0 + n * N * 2), (const __half*) h1, (const float*) (h1 + n * N * 2), y, r1 > r0 ? row : nullptr, r0,
-                                                         K.st + t * HC * N, K.hw + t * HWN, K.rs + t, eps);
+        if (two) {
+            CK(cudaStreamWaitEvent(K.s, cards[K.c == 0 ? 1 : 0].pf.ev_h[b][i], 0));
+            K.mark("wait: parts");
+            const uint8_t* mine = (uint8_t*) P.emb + t * PROW, *other = (uint8_t*) K.recv[b] + t * PROW;
+            k_join_own<<<(unsigned) n, BN, 0, K.s>>>(K.part + t * N, (const __half*) other, (const float*) (other + n * N * 2), y, r1 > r0 ? row : nullptr, r0,
+                                                     K.st + t * HC * N, K.hw + t * HWN, K.rs + t, eps);
+        } else {
+            for (int d = 0; d < NC; ++d)
+                if (d != K.c) CK(cudaStreamWaitEvent(K.s, cards[d].pf.ev_h[b][i], 0));
+            K.mark("wait: parts");
+            JoinIn J{};
+            const size_t Tchunk = (size_t) sl.back().b;
+            const uint8_t* mine = (uint8_t*) P.emb + t * PROW;
+            J.p[K.c] = (const __half*) mine, J.x[K.c] = (const float*) (mine + n * N * 2);
+            for (int d = 0; d < NC; ++d) {
+                if (d == K.c) continue;
+                const int slot = d < K.c ? d : d - 1;
+                const uint8_t* p = (uint8_t*) K.recv[b] + ((size_t) slot * Tchunk + t) * PROW;
+                J.p[d] = (const __half*) p, J.x[d] = (const float*) (p + n * N * 2);
+            }
+            k_join_multi<<<(unsigned) n, BN, 0, K.s>>>(J, y, r1 > r0 ? row : nullptr, r0, K.st + t * HC * N, K.hw + t * HWN, K.rs + t, eps);
+        }
         if (r1 > r0) CK(cudaEventRecord(P.ev_yc[i], K.s));
         K.mark("cards: join");
     }
@@ -2247,7 +2410,7 @@ struct Engine {
                 std::vector<CpuExpert> ce;
                 for (int i = i0; i < T * TK; ++i) {
                     const int e = P.hsel[i];
-                    if (!mine[(size_t) e]) ce.push_back({{&cards[0].L[(size_t) il].fmt, &cards[1].L[(size_t) il].fmt}, {cards[0].half(il, e), cards[1].half(il, e)}, phx + (size_t) (i / TK) * N, 0.f, i / TK}), missed[(size_t) il * NE + e] += 1.f;
+                    if (!mine[(size_t) e]) ce.push_back(cpu_expert(il, e, phx + (size_t) (i / TK) * N, 0.f, i / TK)), missed[(size_t) il * NE + e] += 1.f;
                 }
                 while (cudaEventQuery(P.ev_p) == cudaErrorNotReady) __builtin_ia32_pause();
                 size_t k = 0;
@@ -2384,7 +2547,7 @@ struct Engine {
     // slice i's feed-forward up to the experts: the inputs and picks of this card's tokens
     void pf_inputs(Card& K, int il, int i) {
         Pf& P = K.pf;
-        Card& O = cards[1 - K.c];
+        Card& O = cards[K.c == 0 ? 1 : 0];
         Layer& L = K.L[(size_t) il];
         const Span o = own(K.c, i, lo_[(size_t) il]);
         const size_t t = (size_t) o.a;
@@ -2423,7 +2586,7 @@ struct Engine {
         Layer& L = K.L[(size_t) il];
         const size_t t = (size_t) std::max(sl[(size_t) i].a, lo_[(size_t) il]);
         const int n = sl[(size_t) i].b - (int) t;
-        if (two) CK(cudaStreamWaitEvent(K.s, cards[1 - K.c].pf.ev_b[i], 0)), K.mark("wait: inputs");
+        if (two) CK(cudaStreamWaitEvent(K.s, cards[K.c == 0 ? 1 : 0].pf.ev_b[i], 0)), K.mark("wait: inputs");
         CK(cudaMemcpyAsync(P.hsel + t * TK, K.sel + t * TK, (size_t) n * TK * 4, cudaMemcpyDeviceToHost, K.s));
         CK(cudaEventRecord(P.ev_s[i], K.s));
         k_pairs<<<(unsigned) (n * (N / 1024)), 128, 0, K.s>>>(K.xh + t * N, P.x16);
@@ -2520,7 +2683,7 @@ struct Engine {
         }
 #ifdef DS41
         if (mtp && two) {   // each card has made the rows of its own tokens
-            Card& O = cards[1 - K.c];
+            Card& O = cards[K.c == 0 ? 1 : 0];
             for (int k = 0; k < 2; ++k) CK(cudaStreamSynchronize(P.ln[k].s));
             for (int j = 0; j < 3; ++j)
                 for (int i = 0; i < (int) sl.size(); ++i) {
@@ -2542,7 +2705,7 @@ struct Engine {
             return;
         }
         if (two) {   // the streams both cards need from here on
-            Card& O = cards[1 - K.c];
+            Card& O = cards[K.c == 0 ? 1 : 0];
             after(K, P.px);
             for (int i = 0; i < (int) sl.size(); ++i) {
                 const Span o = own(K.c, i);
@@ -2573,7 +2736,7 @@ struct Engine {
                 CK(cudaStreamSynchronize(K.s));
                 CK(cudaMemcpy(clog[K.c].data() + (size_t) t * VH, K.lg, (size_t) n * VH * 4, cudaMemcpyDeviceToHost));
             }
-            if (t + n == T) k_argmax<<<1, 1024, 0, K.s>>>(K.lg + (size_t) (n - 1) * VH, VH, VH * K.c, K.ham);
+            if (t + n == T) k_argmax<<<1, 1024, 0, K.s>>>(K.lg + (size_t) (n - 1) * VH, vocab_count(K.c), vocab_start(K.c), K.ham);
         }
         K.kind = 0, K.mark("output");
         CK(cudaStreamSynchronize(K.s));
@@ -2662,7 +2825,7 @@ struct Engine {
         }
         const double busy0 = cpub ? cpub->busy_ms() : 0, macs0 = cpub ? cpub->macs() : 0, ex0 = cpub ? cpub->experts() : 0;
         const auto t0 = std::chrono::steady_clock::now();
-        second.both([&] { chunk(cards[1], T, p0); }, [&] { chunk(cards[0], T, p0); });
+        pool.all([&](int c) { chunk(cards[c], T, p0); });
         static const bool stat = env_i("DS4_PF_STAT", 0) != 0;
         if (!jobs_.empty() && (cards[0].prof || stat)) {
             const double ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count(), b = cpub->busy_ms() - busy0, m = cpub->macs() - macs0;
@@ -2698,14 +2861,21 @@ struct Engine {
             mrow0 = p0 + T - n, mrows = n;
         }
         if (count(NM - 1) <= 0) return -1;
-        const float *m0 = cards[0].ham, *m1 = cards[1].ham;
         last_row = (a.logits ? (T - 1) % TW : 0);
+        const float* w = cards[0].ham;
+        for (int c = 1; c < NC; ++c) {
+            const float* m = cards[c].ham;
+            int a0, a1;
+            std::memcpy(&a0, w + 1, 4), std::memcpy(&a1, m + 1, 4);
+            if (m[0] > w[0] || (m[0] == w[0] && a1 < a0)) w = m;
+        }
         int nx;
-        std::memcpy(&nx, (m1[0] > m0[0] ? m1 : m0) + 1, 4);
+        std::memcpy(&nx, w + 1, 4);
         if (a.logits) {
             lrow.resize((size_t) T * V);
             for (int t = 0; t < T; ++t)
-                for (int c = 0; c < NC; ++c) std::memcpy(lrow.data() + (size_t) t * V + (size_t) c * VH, clog[c].data() + (size_t) t * VH, (size_t) VH * 4);
+                for (int c = 0; c < NC; ++c)
+                    std::memcpy(lrow.data() + (size_t) t * V + vocab_start(c), clog[c].data() + (size_t) t * VH, (size_t) vocab_count(c) * 4);
             put("logits", lrow.data(), lrow.size() * 4);
         }
         return nx;
@@ -2795,7 +2965,14 @@ struct Engine {
     int xwords = env_i("DS4_XWORDS", 1), fuse = env_i("DS4_FUSE", 1);
     bool far = false;   // no peer access: the inboxes lie in page-locked RAM, where both cards reach them (as engine-m5n's, M5N_XCHG=host)
     bool words() const { return xwords && (p2p || far) && !a.virt; }   // (on one card a waiting kernel can hold the other's back for good: seen under WSL)
-    Send to_other(Card& K) { return words() ? Send{cards[1 - K.c].in + ((size_t) (K.xt % XR) << 13), (unsigned) (1 + K.xt % 65535)} : Send{}; }
+    Send to_other(Card& K) {
+        Send S{};
+        if (!words()) return S;
+        S.tag = (unsigned) (1 + K.xt % 65535);
+        for (int d = 0; d < NC; ++d)
+            if (d != K.c) S.to[d] = cards[d].in + ((size_t) K.c * XR + (K.xt % XR)) * 8192;
+        return S;
+    }
     void flush(cudaStream_t s) { if (a.virt) cudaStreamQuery(s); }   // (WSL's driver keeps launches back until somebody asks)
     // the streams read for sublayer sub (2 il: attention, 2 il + 1: experts) behind the join I, in one kernel
     static constexpr int HCB = 16, HCT = 256;
@@ -2819,18 +2996,35 @@ struct Engine {
         hc_step(K, sub, T, HcIn{});
         K.mark("streams in");
     }
+    // this card's partial sums to each peer and the peers' into this card's receive buffers (copy-engine path)
+    void parts_fill(Card& K, int T, HcIn& I) {
+        const int b = (int) (K.xk++ & 1);
+        for (int d = 0; d < NC; ++d) {
+            if (d == K.c) continue;
+            Card& O = cards[d];
+            float* dst = O.xrecv[b][K.c];
+            if (O.dev == K.dev) CK(cudaMemcpyAsync(dst, K.part, (size_t) T * N * 4, cudaMemcpyDeviceToDevice, K.s));
+            else CK(cudaMemcpyPeerAsync(dst, O.dev, K.part, K.dev, (size_t) T * N * 4, K.s));
+        }
+        CK(cudaEventRecord(K.ev_x[b], K.s));
+        K.mark("cards: copy");
+        bar.wait();
+        for (int d = 0; d < NC; ++d) if (d != K.c) CK(cudaStreamWaitEvent(K.s, cards[d].ev_x[b], 0));
+        K.mark("cards: wait");
+        for (int d = 0; d < NC; ++d) I.p[d] = d == K.c ? K.part : K.xrecv[b][d];
+    }
     void join_window(Card& K, int T, bool sent, int next = -1) {   // next: the sublayer that reads the streams then
         if ((next >= 0 && fuse) || V41) {
             if (!fuse) next = -1;
             HcIn I;
             if (words()) {
-                I.p0 = K.part, I.in = K.in + ((size_t) (K.xt % XR) << 13), I.tag = (unsigned) (1 + K.xt % 65535), I.c = K.c, I.far = far;
+                I.p[K.c] = K.part, I.c = K.c, I.tag = (unsigned) (1 + K.xt % 65535), I.far = far;
+                for (int d = 0; d < NC; ++d)
+                    if (d != K.c) I.in[d] = K.in + ((size_t) d * XR + (K.xt % XR)) * 8192;
                 if (!sent) I.X = to_other(K);
                 ++K.xt;
-            } else {
-                const float* o = xchg(K, T);
-                I.p0 = K.c ? o : K.part, I.p1 = K.c ? K.part : o;
-            }
+            } else
+                parts_fill(K, T, I);
             hc_step(K, next, T, I);
             K.read = next;
             flush(K.s);
@@ -2839,28 +3033,19 @@ struct Engine {
         }
 #ifndef DS41
         if (!words()) { join(K, T); return; }
-        k_join_x<<<T, 1024, 0, K.s>>>(K.part, K.in + ((size_t) (K.xt % XR) << 13), (unsigned) (1 + K.xt % 65535), K.c, K.st, K.hw, K.rs, eps, sent ? Send{} : to_other(K));
+        const int peer = K.c == 0 ? 1 : 0;
+        k_join_x<<<T, 1024, 0, K.s>>>(K.part, K.in + ((size_t) peer * XR + (K.xt % XR)) * 8192, (unsigned) (1 + K.xt % 65535), K.c, K.st, K.hw, K.rs, eps, sent ? Send{} : to_other(K));
         ++K.xt;
         flush(K.s);
         K.mark("cards: join");
 #endif
     }
-    // this card's partial sums to the other card; returns the other's
-    const float* xchg(Card& K, int T) {
-        Card& O = cards[1 - K.c];
-        const int b = (int) (K.xk++ & 1);
-        if (O.dev == K.dev) CK(cudaMemcpyAsync(O.recv[b], K.part, (size_t) T * N * 4, cudaMemcpyDeviceToDevice, K.s));
-        else CK(cudaMemcpyPeerAsync(O.recv[b], O.dev, K.part, K.dev, (size_t) T * N * 4, K.s));
-        CK(cudaEventRecord(K.ev_x[b], K.s));
-        K.mark("cards: copy");
-        bar.wait();
-        CK(cudaStreamWaitEvent(K.s, O.ev_x[b], 0));
-        K.mark("cards: wait");
-        return K.recv[b];
-    }
     void join(Card& K, int T) {
-        const float* o = xchg(K, T);
-        k_join<<<T, BN, 0, K.s>>>(K.c ? o : K.part, K.c ? K.part : o, K.st, K.hw, K.rs, eps);
+        HcIn I;
+        parts_fill(K, T, I);
+        Parts P;
+        for (int d = 0; d < NC; ++d) P.p[d] = I.p[d];
+        k_join<<<T, BN, 0, K.s>>>(P, K.st, K.hw, K.rs, eps);
         K.mark("cards: join");
     }
     // work beside the main stream: after what K.s has so far; K.s goes on from joined() with both done
@@ -2933,20 +3118,20 @@ struct Engine {
             g_copied += (long) P.early.size();
             guessed.fetch_add(1, std::memory_order_acq_rel);
         } else {
-            const long want = early_at[1] + 1;
+            const long want = early_at[K.c] + 1;
             while (guessed.load(std::memory_order_acquire) < want) __builtin_ia32_pause();
         }
         ++early_at[K.c];
         if (!P.early.empty()) {
             const size_t sb = cache.pools[(size_t) L.cls].bytes;
-            long f = K.c ? fills1.load(std::memory_order_relaxed) : nfill;
+            long f = K.c ? fills[K.c].load(std::memory_order_relaxed) : nfill;
             // (the slots' last readers are done: the host saw picks that came after them on both cards)
             if (!words()) CK(cudaStreamWaitEvent(K.cp, K.ev_d, 0));
             for (const auto& c : P.early) {
                 CK(cudaMemcpyAsync(K.pool[c.cls] + (size_t) c.slot * sb, K.half(l, c.e), L.fmt.bytes, cudaMemcpyHostToDevice, K.cp));
                 CK(cudaEventRecord(K.ev_f[f++ % Card::NFILL], K.cp));
             }
-            if (K.c) fills1.store(f, std::memory_order_release); else nfill = f;
+            if (K.c) fills[K.c].store(f, std::memory_order_release); else nfill = f;
         }
     }
     void attention(Card& K, int il, int T, int p0) {
@@ -3075,7 +3260,9 @@ struct Engine {
                 int& f = pl.fill[(size_t) sl];
                 if (f >= 0) {
                     // (an event used again since stands for a later copy: done then means this one is done too)
-                    if (cudaEventQuery(cards[0].ev_f[f % Card::NFILL]) == cudaSuccess && cudaEventQuery(cards[1].ev_f[f % Card::NFILL]) == cudaSuccess) f = -1;
+                    bool done = true;
+                    for (int c = 0; c < NC; ++c) done = done && cudaEventQuery(cards[c].ev_f[f % Card::NFILL]) == cudaSuccess;
+                    if (done) f = -1;
                     else P.waits.push_back(f);
                 }
             } else {
@@ -3114,7 +3301,7 @@ struct Engine {
         P.njobs = (int) P.jobs.size();
         for (int i = 0; i < T * TK; ++i)
             if (on_cpu[sel[i]] && i % TK < tk) {
-                ce[nc++] = CpuExpert{{&cards[0].L[(size_t) il].fmt, &cards[1].L[(size_t) il].fmt}, {cards[0].half(il, sel[i]), cards[1].half(il, sel[i])}, xf.data() + (size_t) (i / TK) * N, hw[i], i / TK};
+                ce[nc++] = cpu_expert(il, sel[i], xf.data() + (size_t) (i / TK) * N, hw[i], i / TK);
                 if (!(got >> (i / TK) & 1)) got |= 1u << (i / TK), take_x(hx + (size_t) (i / TK) * N, tag(il) & 0xffff, hxs[i / TK], xf.data() + (size_t) (i / TK) * N);
             }
         P.ncpu = nc, cache.cpu += nc;
@@ -3162,11 +3349,12 @@ struct Engine {
             int s0[TK];
             await(hsel + (size_t) il * TW * TK, TK, tag(il), s0, K.s);
             pr_pick += now_s() - t0;
-            while (fills1.load(std::memory_order_acquire) < nfill) __builtin_ia32_pause();   // card 1's copies so far have their events
+            for (int cc = 1; cc < NC; ++cc)
+                while (fills[cc].load(std::memory_order_acquire) < nfill) __builtin_ia32_pause();   // every card's copies so far have their events
             plan(il, T);
             planned.fetch_add(1, std::memory_order_acq_rel);
         } else {
-            const long want = ++plan_at[1];
+            const long want = ++plan_at[K.c];
             while (planned.load(std::memory_order_acquire) < want) __builtin_ia32_pause();
         }
         K.mark("exp: host plans");
@@ -3225,12 +3413,12 @@ struct Engine {
         if (P.njobs && !words()) CK(cudaEventRecord(K.ev_d, K.s));
         if (!P.later.empty()) {
             if (!words()) CK(cudaEventRecord(K.ev_u, K.s)), CK(cudaStreamWaitEvent(K.cp, K.ev_u, 0));
-            long f = K.c ? fills1.load(std::memory_order_relaxed) : nfill;
+            long f = K.c ? fills[K.c].load(std::memory_order_relaxed) : nfill;
             for (const auto& c : P.later) {
                 CK(cudaMemcpyAsync(place(c), from(c), L.fmt.bytes, cudaMemcpyHostToDevice, K.cp));
                 CK(cudaEventRecord(K.ev_f[f++ % Card::NFILL], K.cp));
             }
-            if (K.c) fills1.store(f, std::memory_order_release); else nfill = f;
+            if (K.c) fills[K.c].store(f, std::memory_order_release); else nfill = f;
         }
         unsigned mask[4] = {};
         for (int i = 0; i < P.njobs; ++i) mask[P.jobs[(size_t) i].pick / TK] |= 1u << (P.jobs[(size_t) i].pick % TK);
@@ -3245,7 +3433,6 @@ struct Engine {
         k_exp_sum<<<dim3(N / 2 / 256, T), 256, 0, K.s>>>(K.ey, m4, add ? hy : nullptr, K.part, to_other(K));
         K.mark("exp: sum");
     }
-    std::atomic<long> fills1{0};   // card 1's copy of nfill
     void feed_forward(Card& K, int il, int T) {
         Layer& L = K.L[(size_t) il];
         read_streams(K, 2 * il + 1, T);
@@ -3307,7 +3494,7 @@ struct Engine {
             put("result_norm", v.data(), v.size() * 4);
         }
         head_rows(K, K.x, K.lg, T);
-        k_argmax<<<T, 1024, 0, K.s>>>(K.lg, VH, VH * K.c, K.ham);
+        k_argmax<<<T, 1024, 0, K.s>>>(K.lg, vocab_count(K.c), vocab_start(K.c), K.ham);
         K.kind = 0, K.mark("output");
         const double t0 = now_s();
         CK(cudaStreamSynchronize(K.s));
@@ -3349,7 +3536,11 @@ struct Engine {
             bar.wait();
             if (K.c == 0) {
                 std::vector<float> s(v.size());
-                for (size_t i = 0; i < s.size(); ++i) s[i] = v[i] + other[1][i];
+                for (size_t i = 0; i < s.size(); ++i) {
+                    float x = 0.f;
+                    for (int c = 0; c < NC; ++c) x += other[c][i];
+                    s[i] = x;
+                }
                 put(std::string(n) + "-" + std::to_string(il), s.data(), s.size() * 4);
             }
             bar.wait();
@@ -3359,7 +3550,8 @@ struct Engine {
         static std::vector<float> v[NC];
         v[K.c] = fetch(K, K.st, (size_t) T * HC * N);
         bar.wait();
-        if (K.c == 0 && std::memcmp(v[0].data(), v[1].data(), v[0].size() * 4)) std::fprintf(stderr, "ds4: the cards differ after layer %d\n", il);
+        if (K.c == 0) for (int c = 1; c < NC; ++c)
+            if (std::memcmp(v[0].data(), v[c].data(), v[0].size() * 4)) std::fprintf(stderr, "ds4: card %d differs after layer %d\n", c, il);
         bar.wait();
     }
     // both cards run ids[0 .. T) at position toks.size(); next[t] = the greedy token after ids[t]. The conversation grows only in run()
@@ -3367,7 +3559,7 @@ struct Engine {
         win(ids, T, next);
         toks.insert(toks.end(), ids, ids + T);
     }
-    void new_tags() { ++wins, planned.store(0), plan_at[1] = 0, guessed.store(0), early_at[0] = early_at[1] = 0; }
+    void new_tags() { ++wins, planned.store(0), guessed.store(0); for (int c = 0; c < NC; ++c) plan_at[c] = 0, early_at[c] = 0; }
     // -------------------------------------------------------------- the draft head: the model's own next layer. Its input at position t: the
     // streams after the model's last layer at t and the token at t + 1; its output: the token at t + 2. It attends to its own last 128
     // rows, so every position is fed to it, with the drafts or (cheaper) without
@@ -3400,7 +3592,7 @@ struct Engine {
             k_mvf<256><<<dim3(HC, 1), 256, 0, K.s>>>(K.mfn, HC * N, K.st, HC * N, K.mix, HC);
             k_hc_head<<<1, 1024, 0, K.s>>>(K.st, K.mix, K.rs, K.mbase, K.mscale, K.mon, K.x, eps, heps);
             head_rows(K, K.x, K.mlg, 1);
-            k_argmax_p<<<1, 1024, 0, K.s>>>(K.mlg, VH, VH * K.c, K.mham);
+            k_argmax_p<<<1, 1024, 0, K.s>>>(K.mlg, vocab_count(K.c), vocab_start(K.c), K.mham);
             K.mark("output");
         }
         K.st = st, K.rs = rs, K.qr = qr, K.hw = h, K.mix = mx;
@@ -3448,7 +3640,7 @@ struct Engine {
     void ds_pick(Card& K, int i) {   // row i's draft: hw1 holds what follows from the token before it
         CK(cudaMemcpyAsync(K.dw1, hw1, (size_t) K.dw2.cols * 4, cudaMemcpyHostToDevice, K.s));
         mvq(K, K.dw2, K.dw1, K.dw2.cols, K.mlg + (size_t) i * VH, VH, 1, 0, 1);
-        k_argmax_p<<<1, 1024, 0, K.s>>>(K.mlg + (size_t) i * VH, VH, VH * K.c, K.mham);
+        k_argmax_p<<<1, 1024, 0, K.s>>>(K.mlg + (size_t) i * VH, vocab_count(K.c), vocab_start(K.c), K.mham);
         K.mark("output");
         flush(K.s);
         CK(cudaStreamSynchronize(K.s));
@@ -3475,14 +3667,14 @@ struct Engine {
             for (int a = t0, n; a < end; a += n) n = std::min({TW, end - a, 256 - (a & 255)}), ds_feed(K, n, a);
             ds_block(K, T, end), ds_pick(K, 0);
         };
-        second.both([&] { go(cards[1]); }, [&] { go(cards[0]); });
+        pool.all([&](int c) { go(cards[c]); });
         lim = NM, mtp_fed = end, pr_mtp += now_s() - t, ++n_mtp;
         return mtp_result(p);
     }
     int mtp_more(int d, int, float* p) {   // the draft behind draft d
         if (bi + 1 >= bT) return -1;
         ++bi, ds_prev(d);
-        second.both([&] { CK(cudaSetDevice(cards[1].dev)), ds_pick(cards[1], bi); }, [&] { CK(cudaSetDevice(cards[0].dev)), ds_pick(cards[0], bi); });
+        pool.all([&](int c) { CK(cudaSetDevice(cards[c].dev)), ds_pick(cards[c], bi); });
         return mtp_result(p);
     }
     void mtp_back(int n) {   // the conversation ends at n now
@@ -3497,7 +3689,7 @@ struct Engine {
         for (int t = 0; t < T; ++t) dequant(te.type, te.data + (size_t) next[t] * te.row_bytes(), memb + (size_t) t * N, N);
         new_tags(), lim = NL;
         auto go = [&](Card& K) { mtp_pass(K, (own ? K.mst : K.st) + (size_t) row * HC * N, T, p0, draft); if (!draft) CK(cudaStreamSynchronize(K.s)); };
-        second.both([&] { go(cards[1]); }, [&] { go(cards[0]); });
+        pool.all([&](int c) { go(cards[c]); });
         lim = NM, pr_mtp += now_s() - t0, n_mtp += draft;
     }
     // the positions it lacks, as far as their streams are there, the newest token after them being cur; p: also its draft for the token
@@ -3528,10 +3720,18 @@ struct Engine {
     void other_text(int n) { mtp_fed = mrows = 0, mrow0 = n; }   // the n tokens now read are not the ones its inputs are there for
 #endif
     int mtp_result(float* p) const {
-        const float *a0 = cards[0].mham, *a1 = cards[1].mham, *w = a1[0] > a0[0] ? a1 : a0;
+        const float* w = cards[0].mham;
+        for (int c = 1; c < NC; ++c) {
+            const float* m = cards[c].mham;
+            int a0, a1;
+            std::memcpy(&a0, w + 1, 4), std::memcpy(&a1, m + 1, 4);
+            if (m[0] > w[0] || (m[0] == w[0] && a1 < a0)) w = m;
+        }
         int id;
         std::memcpy(&id, w + 1, 4);
-        *p = 1.f / (a0[2] * std::exp(a0[0] - w[0]) + a1[2] * std::exp(a1[0] - w[0]));
+        float z = 0.f;
+        for (int c = 0; c < NC; ++c) z += cards[c].mham[2] * std::exp(cards[c].mham[0] - w[0]);
+        *p = 1.f / z;
         return id;
     }
     // the draft after the draft d it gave for position pos + 1 (its rows for unread positions are written again later)
@@ -3557,15 +3757,20 @@ struct Engine {
                 std::fwrite(r, 2, 1 + 2 * TK, trace);
             }
         const double t0 = now_s();
-        second.both([&] { window(cards[1], T, p0); }, [&] { window(cards[0], T, p0); });
+        pool.all([&](int c) { window(cards[c], T, p0); });
         pr_win += now_s() - t0;
 #ifdef DS41
         feats(p0, T, 0);
 #endif
         mrow0 = p0, mrows = T, mtp_fed = std::min(mtp_fed, p0);
         for (int t = 0; t < T; ++t) {
-            const float *m0 = cards[0].ham + 2 * t, *m1 = cards[1].ham + 2 * t;
-            const float* m = m1[0] > m0[0] ? m1 : m0;
+            const float* m = cards[0].ham + 2 * t;
+            for (int c = 1; c < NC; ++c) {
+                const float* o = cards[c].ham + 2 * t;
+                int a0, a1;
+                std::memcpy(&a0, m + 1, 4), std::memcpy(&a1, o + 1, 4);
+                if (o[0] > m[0] || (o[0] == m[0] && a1 < a0)) m = o;
+            }
             std::memcpy(next + t, m + 1, 4);
         }
         if (a.logits) {
@@ -3576,7 +3781,8 @@ struct Engine {
             }
             lrow.resize((size_t) T * V);
             for (int t = 0; t < T; ++t)
-                for (int c = 0; c < NC; ++c) std::memcpy(lrow.data() + (size_t) t * V + (size_t) c * VH, h[c].data() + (size_t) t * VH, (size_t) VH * 4);
+                for (int c = 0; c < NC; ++c)
+                    std::memcpy(lrow.data() + (size_t) t * V + vocab_start(c), h[c].data() + (size_t) t * VH, (size_t) vocab_count(c) * 4);
             put("logits", lrow.data(), lrow.size() * 4);
         }
     }

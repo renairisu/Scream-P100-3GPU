@@ -3,13 +3,15 @@
 // Dense matrices live on the cards as Q8_0 in two arrays (q int8 [rows][cols], s f16 [rows][cols / 32]): the file's Q8_0 ones as they
 // are, its Q4_K / Q5_K / Q6_K ones requantized (their own step is 4 to 16 times coarser than the one added).
 //
-// Experts stay in the file's formats (IQ2_XS, IQ3_XXS, MXFP4), a half a card: the card's 1024 of the 2048 hidden units, so gate and up
-// by rows and down by columns. Inside a half every matrix's fields lie apart, so each load is aligned (the same bytes in total):
+// Experts stay in the file's formats (IQ2_XS, IQ3_XXS, MXFP4 for V4; IQ1_S, IQ1_M, IQ2_XXS, IQ2_XS, IQ2_S for V4.1), one slice a
+// card: V4's 1024 of 2048 hidden units on each of two cards, V4.1's 768 of 2304 on each of three, so gate and up by rows and down by
+// columns. Inside a slice every matrix's fields lie apart, so each load is aligned (the same bytes in total):
 //   IQ2_XS   codes [rows][sb][32 u16] | scales [rows][sb][8 B] | d [rows][sb] f16
 //   IQ3_XXS  codes [rows][sb][64 B] | scale and signs [rows][sb][8 u32] | d [rows][sb] f16
 //   MXFP4    nibbles [rows][8 sb][16 B] | exponents [rows][8 sb]
 // with sb = columns / 256.
 #pragma once
+#include "ds4_nc.h"
 #ifdef DS41
 #include "ds41_tables.h"
 #endif
@@ -27,9 +29,9 @@
 namespace ds4 {
 using q4e::GTensor;
 #ifdef DS41
-constexpr int EN = 5120, EH = 1152;   // an expert's width, a card's half of its hidden units
+constexpr int EN = 5120, EH = 2304 / NC;   // an expert's width, a card's slice of its hidden units
 #else
-constexpr int EN = 4096, EH = 1024;
+constexpr int EN = 4096, EH = 2048 / NC;
 #endif
 
 inline float h2f(uint16_t h) {

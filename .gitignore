@@ -22,6 +22,16 @@ __pycache__/
 /engine-mg/*.log
 /engine-mg/serve/mg_vis
 /engine-mg/serve/mg_vis-gpu
+/engine-ds4/ds4
+/engine-ds4/ds4.new
+/engine-ds4/ds41
+/engine-ds4/ds41.new
+/engine-ds4/*.log
+/engine-ds4/*.o
+/engine-ds4/serve/ds4_tok
+/engine-ds4/serve/dspark_to_gguf
+/engine-ds4/serve/mtp_to_gguf
+/engine-ds4/serve/make_tiny
 /*.log
 
 # Model weights and local model directories: too large to push (tens of GB)

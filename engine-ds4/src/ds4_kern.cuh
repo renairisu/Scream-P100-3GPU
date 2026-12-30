@@ -4,6 +4,7 @@
 // (MIT), written here from them. Sums run in a fixed order, so both cards get the same bits from the same inputs.
 #pragma once
 #include <cuda_fp16.h>
+#include "ds4_nc.h"
 
 #include <cstddef>
 #include <cstdint>
@@ -17,12 +18,16 @@ constexpr int N = 5120, QR = 1280, IH = 32, NEMAX = 384, FE = 2304, BN = 640;
 constexpr bool V41 = false;
 constexpr int N = 4096, QR = 1024, IH = 64, NEMAX = 256, FE = 2048, BN = 1024;
 #endif
-constexpr int HC = 4, NC = 2;                                 // N: the embedding; hyper-connection streams, cards
+constexpr int HC = 4;                                         // hyper-connection streams
 constexpr int PN = N / BN, BW = BN / 32;                      // a row of N as PN values of each of a block's BN threads
 constexpr int HWN = V41 ? 24 : 20;                            // a sublayer's values that its write (and V4.1's next read) needs
 constexpr int PBITS = V41 ? 9 : 8;                            // bits of a pick in a word for the host
-constexpr int NH = 64, NHC = NH / NC, HD = 512;               // heads (a card's), their width; one K = V head of 512
-constexpr int OG = 8, OGC = OG / NC, ORK = 1024;              // QR: q's low rank; output groups (a card's), a group's low rank
+// V4.1 splits 64 query heads over 3 cards as 24 / 24 / 16 in 32 head slots (8-head output groups: 3 / 3 / 2 in 4 slots a card,
+// the remaining slots zero-padded); the kernels keep their 32-head layout.
+constexpr int NH = 64, NHC = 32, HD = 512;                    // head slots a card, their width; one K = V head of 512
+constexpr int OG = 8, OGC = 4, ORK = 1024;                    // QR: q's low rank; output group slots, a group's low rank
+constexpr int NH_START[3] = {0, 24, 48}, NH_COUNT[3] = {24, 24, 16};
+constexpr int OG_START[3] = {0, 3, 6}, OG_COUNT[3] = {3, 3, 2};
 constexpr int RD = 64;                                        // RoPE on the last 64 dimensions of a head
 constexpr int WIN = 128, R4 = 4, R128 = 128;                  // the sliding window, the CSA and HCA compression ratios
 constexpr int ID = 128, ITOP = 512;                           // the indexer's IH heads' width, picked blocks
@@ -81,10 +86,13 @@ constexpr int XR = 4;
 __device__ __forceinline__ unsigned f24(float v) { const unsigned u = __float_as_uint(v); return (u >> 8) + ((u >> 7) & 1); }
 __device__ __forceinline__ float r24(float v) { return __uint_as_float(f24(v) << 8); }   // both cards add the same numbers
 struct Send {
-    unsigned long long* to = nullptr;   // the other card's inbox, this exchange's rows
+    unsigned long long* to[NC] = {};    // each peer's inbox page for this exchange (null: no send)
     unsigned tag = 0;                   // 1 .. 65535
     __device__ __forceinline__ void put(size_t t, int i, float a, float b) const {   // values i and i + N / 2 of row t
-        to[t * (N / 2) + i] = (unsigned long long) tag << 48 | (unsigned long long) f24(b) << 24 | f24(a);
+        const unsigned long long w = (unsigned long long) tag << 48 | (unsigned long long) f24(b) << 24 | f24(a);
+#pragma unroll
+        for (int d = 0; d < NC; ++d)
+            if (to[d]) to[d][t * (N / 2) + i] = w;
     }
 };
 __device__ __forceinline__ void x_wait(volatile unsigned long long* o, unsigned tag, float& a, float& b) {
@@ -528,13 +536,18 @@ __device__ __forceinline__ void hc_write(const float (&full)[PN], float* __restr
     ss = bsum<BW>(ss, red);
     if (threadIdx.x == 0) *rs = rsqrtf(ss / (HC * N) + eps);
 }
-__global__ void __launch_bounds__(BN) k_join(const float* __restrict__ p0, const float* __restrict__ p1, float* __restrict__ st,
-                                               const float* __restrict__ hw, float* __restrict__ rs, float eps) {
+struct Parts { const float* p[NC] = {}; };
+__global__ void __launch_bounds__(BN) k_join(Parts P, float* __restrict__ st, const float* __restrict__ hw, float* __restrict__ rs, float eps) {
     __shared__ float red[BW];
     const size_t t = blockIdx.x;
     float full[PN];
 #pragma unroll
-    for (int j = 0; j < PN; ++j) full[j] = p0[t * N + threadIdx.x + BN * j] + p1[t * N + threadIdx.x + BN * j];
+    for (int j = 0; j < PN; ++j) {
+        float s = P.p[0][t * N + threadIdx.x + BN * j];
+#pragma unroll
+        for (int d = 1; d < NC; ++d) s += P.p[d][t * N + threadIdx.x + BN * j];
+        full[j] = s;
+    }
     hc_write(full, st + t * HC * N, hw + t * HWN, rs + t, eps, red);
 }
 // the same with the other card's part from this card's inbox as it arrives; c: this card. X: this card's part goes to the other card first
@@ -549,7 +562,7 @@ __global__ void __launch_bounds__(1024) k_join_x(const float* __restrict__ part,
     float mine[4], full[4];
 #pragma unroll
     for (int j = 0; j < 4; ++j) mine[j] = part[t * N + id + 1024 * j];
-    if (X.to) X.put(t, id, mine[0], mine[2]), X.put(t, id + 1024, mine[1], mine[3]);
+    X.put(t, id, mine[0], mine[2]), X.put(t, id + 1024, mine[1], mine[3]);
     x_wait(o, tag, full[0], full[2]), x_wait(o + 1024, tag, full[1], full[3]);
 #pragma unroll
     for (int j = 0; j < 4; ++j) full[j] = c ? full[j] + r24(mine[j]) : r24(mine[j]) + full[j];
@@ -606,8 +619,8 @@ __global__ void __launch_bounds__(1024) k_hc_read(const float* __restrict__ st, 
 // a P100 has room for 448, blocks are handed out token by token. Wt: the rows of fn by groups of 32 columns, [group][6][32] float4
 constexpr int HcG = 64 * 32 + 64 * 2;   // words of a token
 struct HcIn {
-    const float *p0 = nullptr, *p1 = nullptr;   // the two parts in the cards' order (p0 null: no join, the streams are ready), or
-    unsigned long long* in = nullptr;           // p0 this card's part and the other's words from the inbox
+    const float* p[NC] = {};                    // partials in card order (p[c] null: no join, the streams are ready)
+    const unsigned long long* in[NC] = {};      // words from each peer's inbox region here (p[c] this card's part)
     unsigned tag = 0;
     int c = 0;
     Send X{};
@@ -641,17 +654,33 @@ __global__ void __launch_bounds__(NT) k_hc_step(HcIn I, float* __restrict__ st, 
     float v[HT], ss = 0.f;
 #pragma unroll
     for (int k = 0; k < HT; ++k) v[k] = s[(h0 + k) * N];
-    if (I.p0) {
+    if (I.p[I.c]) {
         const size_t q = t * N + i;
-        if (I.in) {
+        bool any_in = false;
+#pragma unroll
+        for (int d = 0; d < NC; ++d) any_in = any_in || I.in[d];
+        if (any_in) {
             if (tid < HF) {
-                const float a = I.p0[q], c = I.p0[q + N / 2];
-                if (I.X.to) I.X.put(t, i, a, c);
-                float oa, oc;
-                x_wait(I.in + t * (N / 2) + i, I.tag, oa, oc);
-                full[tid] = I.c ? oa + r24(a) : r24(a) + oa, full[tid + HF] = I.c ? oc + r24(c) : r24(c) + oc;
+                const float a = I.p[I.c][q], c = I.p[I.c][q + N / 2];
+                I.X.put(t, i, a, c);
+                float va[NC], vc[NC];
+                va[I.c] = r24(a), vc[I.c] = r24(c);
+#pragma unroll
+                for (int d = 0; d < NC; ++d) {
+                    if (d == I.c) continue;
+                    x_wait((volatile unsigned long long*) (I.in[d] + t * (N / 2) + i), I.tag, va[d], vc[d]);
+                }
+                float fa = va[0], fc = vc[0];
+#pragma unroll
+                for (int d = 1; d < NC; ++d) fa += va[d], fc += vc[d];
+                full[tid] = fa, full[tid + HF] = fc;
             }
-        } else if (tid < P) full[tid] = I.p0[q] + I.p1[q];
+        } else if (tid < P) {
+            float sm = I.p[0][q];
+#pragma unroll
+            for (int d = 1; d < NC; ++d) sm += I.p[d][q];
+            full[tid] = sm;
+        }
 #pragma unroll
         for (int k = 0; k < HT; ++k) S[h0 + k][j] = v[k];
         __syncthreads();
@@ -719,8 +748,8 @@ __global__ void __launch_bounds__(NT) k_hc_step(HcIn I, float* __restrict__ st, 
         if (b == 0 && lk < 3) mix[t * NMIX + 3 * (lane >> 2) + lk] = a;
     }
     __syncthreads();
-    const float r = I.p0 ? rsqrtf(fin[3] / (HC * N) + eps) : rs[t];
-    if (I.p0 && b == 0 && tid == 0) rs[t] = r;
+    const float r = I.p[I.c] ? rsqrtf(fin[3] / (HC * N) + eps) : rs[t];
+    if (I.p[I.c] && b == 0 && tid == 0) rs[t] = r;
     // the streams' reading
     float y = 0.f, sq = 0.f, mx = 0.f;
     if (tid < P) {
@@ -2077,7 +2106,7 @@ __global__ void k_exp_sum(const float* __restrict__ y, uint4 mask, const float* 
         if (hy) s[h] += hy[(size_t) t * N + at];
         part[(size_t) t * N + at] = s[h];
     }
-    if (X.to) X.put(t, i, s[0], s[1]);
+    X.put(t, i, s[0], s[1]);
 }
 
 // the largest of a card's logits: value, id (as float bits) for the host. One block of 1024 a token

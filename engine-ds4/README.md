@@ -1,6 +1,7 @@
-# engine-ds4: DeepSeek V4 Flash and V4.1 Flash on two Tesla P100
+# engine-ds4: DeepSeek V4 Flash (two P100) and V4.1 Flash (three P100)
 
-Our own CUDA engine for two DeepSeek models on two 16 GB P100s, with the experts in RAM and a CPU that helps:
+Our own CUDA engine for two DeepSeek models, with the experts in RAM and a CPU that helps when it has AVX-512 VNNI. **This fork ports DeepSeek V4.1 Flash to three Tesla P100 16 GB (`MODEL=v41`, `ds41`); the V4 Flash build (`./ds4`) remains the upstream two-card engine.** The 3-card port and its measured results are described first; the upstream two-card measurements and design notes follow below.
+
 - **V4 Flash**: 284B, 43 layers of 256 experts, 6 a token, as Unsloth's `UD-Q2_K_XL` GGUF (97 GB);
 - **V4.1 Flash** (the 1214 release): 552B, 40 layers of 384 experts, 6 a token, as ISTA DASLab's `IQ1_M` GGUF (121 GB), and beside it the Engram
   table, 197B more (111 GB), which stays on the disk. [Its own part of this page](#deepseek-v41-flash).
@@ -10,6 +11,29 @@ Written from scratch with what engine-q4e (Qwen4) and engine-m5n (Mistral 5 Nano
 
 > ⚠️ **Test build.** We measured it on one machine; one more has run V4.1 Flash since, [without a P100](#other-machines). Reports are welcome in the
 > [issues](https://github.com/Megla123/Scream-P100/issues): your cards, CPU and RAM, the engine's first lines and its tok/s.
+
+## Three-card V4.1 Flash port (this fork)
+
+All 40 model layers and the 3 DSpark layers run over 3× Tesla P100 16 GB at 125 W/card, with the model shards on NVMe and the Engram table mmap'd from disk:
+
+- **Query heads 24 / 24 / 16** in 32 head slots per card; the 8-head output groups split **3 / 3 / 2** in 4 group slots/card (padded Q8 rows and `attn_output_b` columns zeroed, pads get zero queries/sinks and multiply zero rows). `attn_q_b` rows, `attn_output_a` rows, `attn_output_b` columns and `attn_sinks` are sliced per card; `k_qh`/`k_qw`/attention kernels keep their 32-slot shapes.
+- **Experts 2304 / 3 = 768 hidden units per card** (gate/up rows and down columns); each card holds 38.4 GB in page-locked RAM (115.1 GB total across 3 cards, unchanged from the upstream two-card pool) and packs its own slice with `MatFmt`/`pack_mat`. Shared-expert gate/up rows and down columns split 768/card; router, indexer, compressors, KV rows and Engram projection run on every card.
+- **Vocabulary** split 43,104 / 43,104 / 43,072 rows (for 129,280 total) with a 43,104-row buffer stride; `k_argmax`, `k_argmax_p`, `k_top_keys`, logits dumps and `Serve::logits`/`top_logits` use per-card start/count (3-way sorted merge). `--virtual` and tiny models use the same dynamic split (rounded to 32-row blocks).
+- **Three-way partial joins.** Window/attention/FFN/shared/expert sums: 3-source P2P inbox words (or host-memory words/copy-engine fallback), summed in card order 0, 1, 2 in `k_step41`/`k_hc_step`/`k_join_multi`. Chunk prefill for V4.1 initially keeps **every slice token on every card** (`two=false`; no token splitting) and joins attention/FFN partials from f16 packed rows + scales in card order, so all cards hold identical streams. Chunk pruning, CPU-batch sharing hooks, slices/lanes, DSpark features and `--check` work on the 3-card path.
+- **DSpark** (3 layers, 176 experts kept in VRAM slots), Engram rows on SSD, snapshot/park paths and the server protocol are 3-card aware.
+
+| Three-card V4.1 Flash (125 W/card, GPU experts only — this host Xeon has no AVX-512 VNNI) | Result |
+|---|---:|
+| Model load (dense 34.6 s + 115.1 GB experts + RAM probe) | ~5 min |
+| Reading 300-token prompt (server prefill, ctx 4k) | **146 tok/s** cold (2.06 s) / **244–254 tok/s** warm |
+| Writing with DSpark drafts (server, 24-token replies) | **74–88 tok/s** (15/15 drafts stood on repeated prompt; DSpark head probe 1/1) |
+| CLI raw writing with `--check` (8-token prompts, cold misses) | 22.7–37.9 tok/s (check overhead included) |
+| VRAM/card at ctx 8,192 | 15.1 GiB (3,887 expert slots = 25.3 % + 176 DSpark slots), ~1 GiB free on card 0 |
+| `--check` real model (all layers, all cards identical streams) | window 8 tok; chunk 8 tok; chunk 23 tok; chunk 300 tok |
+
+- Verified on the real IQ1_M model with `--check`: all 3 cards bitwise-identical after every layer on window and chunk paths (8, 23, 300 tokens); real chunk 300-token prefill with pruning ran and the server protocol checks passed except a repeated-prompt length check where the model emitted EOS at 11 tokens. Tiny V4.1 model tested `--virtual` equivalence, chunk-vs-window equivalence, `prune=0`, multi-chunk, DSpark drafts, Engram layers, CPU-plain window/chunk-Batch paths, P2P off (`DS4_P2P=0`), `DS4_XWORDS=0`, `DS4_FUSE=0`, and `test_engine.py` 12/12.
+- AVX-512 VNNI CPU expert code (`CpuExperts`/`CpuBatch`) is updated to `NC=3` slices (`EH=768`, `f[NC]`/`half[NC]`, 3-card down sums, 6 gate/up blocks of 384) and compiles, but this rig's Broadwell E5-2680 v4 has no VNNI, so the 3-card tests ran GPU-only with the CPU paths disabled. V4 Flash's two-card build still compiles and passed tiny-model window/chunk `--check`, copy-mode and `--virtual` checks; its split-token chunk path matched its `--virtual` run.
+- `DS4_PF_SPLIT` (token splitting) applies to the two-card V4 path; V4.1 uses 3-card `two=false` chunk slices. At 3 cards the per-card expert slice is 2/3 of the old half, so total page-locked RAM is unchanged while expert arithmetic is spread over 3 cards; padded head/group slots add some attention work.
 
 ![DeepSeek V4 Flash 284B on two Tesla P100: 50 tok/s writing, 974 reading 16k tokens, 97 GB of weights, the CPU as a third processor](../docs/ds4-1225.jpg)
 
@@ -41,7 +65,8 @@ Short prompts are bound by the experts they miss, not by arithmetic: a new subje
 
 llama.cpp's CPU path rounds activations to 8 bits itself, so part of this is its own. The noise of a mean -log p is 0.004 for the long text and 0.011 for the short one.
 
-## DeepSeek V4.1 Flash
+## DeepSeek V4.1 Flash (upstream two-card measurements)
+The numbers and notes in this section are the upstream two-P100 (175 W, i9-10900X, 147 GB RAM) measurements kept for reference; the 3-card port results are in [Three-card V4.1 Flash port](#three-card-v41-flash-port-this-fork) above.
 ![DeepSeek V4.1 Flash 552B on two Tesla P100: 42 tok/s writing, 1,278 reading 16k new tokens, a 111 GB table on the SSD](../docs/ds41-1225.jpg)
 
 Nearly twice the parameters of V4 Flash, and it reads long prompts faster: its experts take 1.8 bits a weight instead of 2.6, and its last layers skip
@@ -114,22 +139,17 @@ The server sees from the file which model it is, and speaks its template and its
 | 64 slots, the experts in RAM like the model's | 38.8 / 36.7 with one draft, then the machine ran out of memory: 4.4 GB more to page-lock |
 
 ## How it works
-- **Half of everything on each card.** Every layer runs on both: 32 of the 64 heads, half of every expert's hidden units, half of the output
-  vocabulary. Partial sums meet twice a layer, card 0's + card 1's on both, so both hold the same bits (`--check`).
+- **Every layer on every card.** V4 Flash (two cards): 32 of 64 heads, half of every expert's hidden units, half the output vocabulary. V4.1 Flash (three cards): 24/24/16 query heads in 32 slots, 3/3/2 output groups in 4 slots, 768 of 2304 expert hidden units, vocabulary 43104/43104/43072. Partial sums meet twice a layer and are added in fixed card order so every card holds the same bits (`--check`).
 - **FP16 pairs** (m5n's trick): the experts' and a chunk's dense products run two at a time, FP32 sums, a flush every 256 columns.
-- **Experts** (89 GB) lie as two halves in page-locked RAM; ~2,780 slots a card (25 %) hold the ones in use (LRU). One guess a layer, by the
-  layer's own router on the streams before the attention, is copied ahead: its first guess is right in 99.7 % of the cases, its sixth in 59 %.
+- **Experts** (V4: 89 GB in two halves; V4.1: 115.1 GB in three 38.4 GB slices) lie in page-locked RAM; ~25 % fit in VRAM LRU slots a card (V4.1 at 8k context: 3,887 slots + 176 DSpark slots). One guess a layer, by the layer's own router on the streams before the attention, is copied ahead: its first guess is right in 99.7 % of the cases, its sixth in 59 %.
 - **A missing expert** goes over PCIe (0.36 ms, both halves at once) or is computed by the CPU (~0.24 ms), whichever is done first.
 - **RAM by its speed.** With unequal DIMMs only part of the RAM lies on all channels: here 55 GB read at 58 GB/s, 33 GB at 31, 20 GB at 16. The
   engine takes more 2 MiB pages than it needs, times each, keeps the fastest and puts the most missed experts there (`DS4_HEAT`, learned
   while it runs). For ~40 s at the start this uses all free RAM but 10 GB; `DS4_RAM_PROBE=0` turns it off.
 - **Prompts in chunks** of 16,384. The chunk's buffers are the memory of the last expert slots, only as many as its length needs. From 768
   tokens on all experts travel ahead of the compute, but those the CPU takes; shorter chunks copy what was picked.
-- **The cards split a chunk's tokens too**: each prepares its half of them (streams, queries, compressors, indexer, shared expert) and sends the
-  other what it needs. A chunk runs in slices of 1,024 on two streams a card, so that one's waits are filled by the other's work.
-- **The CPU is a third processor.** From 4,100 tokens on it computes 36 % of the experts' work, the experts with the most picks, as blocks of 32
-  hidden units x 512 columns x 12 tokens with AVX-512 VNNI: 2.45 T products/s on ten cores. Between 768 and 4,096 tokens the copies are the limit,
-  not the products: there it takes the experts with the fewest picks, whose copies are then not needed.
+- **Chunk tokens and slices**: the two-card V4 build splits a slice's tokens between cards; the 3-card V4.1 build initially keeps all tokens on every card (`two=false`) and joins the three f16-packed partials in card order. Chunks run in slices on two streams a card, so one lane's waits are filled by the other's work.
+- **The CPU is a third processor when it has AVX-512 VNNI.** From 4,100 tokens on it computes 36 % (V4; V4.1: 40 %) of the experts' work, the experts with the most picks, as blocks of 32 hidden units x 512 columns x 12 tokens. Between 768 and 4,096 tokens the copies are the limit, not the products: there it takes the experts with the fewest picks, whose copies are then not needed. V4.1's CPU code is updated for 3 slices; on the 3-card rig's Broadwell Xeon it is compiled out (`VNNI=0`) and all experts run on the cards.
 - **Drafts**: the model's own MTP head (from the original release, below) or the conversation itself, checked in windows of up to 4 tokens. 85 to
   95 % of the head's first drafts stand, but a window of two tokens takes ~40 % longer than one (the second brings its own experts), so one draft a window is about best.
 - **Going back** in a conversation: the compressed rows only grow, the short rings come from a copy in host memory, one a chunk (`DS4_CHUNK=8192`:
@@ -138,9 +158,8 @@ The server sees from the file which model it is, and speaks its template and its
   rings) and comes back with its next turn, byte for byte (`DS4_PARK_MIB`).
 
 ## What it needs
-- **Two Tesla P100 16 GB**, both free, on PCIe 3.0 x16 for these speeds. Card to card (P2P) is tried first, host memory is the fallback.
-- **128 GB of RAM.** 93 GB of it is page-locked for the experts, so 96 GB is not enough. The engine
-  checks this first and stops with a message.
+- **Two Tesla P100 16 GB for V4 Flash; three Tesla P100 16 GB for V4.1 Flash**, all free, on PCIe 3.0. Card to card (P2P) is tried first (measured 5.4–5.5 GB/s through the PHB here), host memory is the fallback (`DS4_P2P=0`, `DS4_XWORDS=0`).
+- **128 GB of RAM minimum.** V4 page-locks ~93 GB; V4.1 page-locks **115.1 GB** (3 × 38.4 GB), so 128 GB is the practical minimum (this 125 GiB rig starts with ~120 GiB `MemAvailable`). The engine checks this first and stops with a message.
 - **Look at `CmaFree` in `/proc/meminfo` if RAM is short.** That memory counts as free, but it cannot be page-locked. On Ubuntu's kernel `7.3.0-1003-nvidia` it was about 18 GB, held for Kexec
   HandOver. The kernel parameter `kho=off`, and no memory set aside for `kdump`, gave 22.5 GB back on a machine with 128 GB (sbendhiba, [#101](https://github.com/Megla123/Scream-P100/issues/101)).
 - Linux, CUDA 12.x (the last with Pascal), g++-13 (or `CXX=g++-14`), cmake, Python 3 with `jinja2`, 101 GB of disk.
@@ -165,7 +184,8 @@ Until 25 Dec the CPU's files were always compiled for AVX-512: on the E5-2673 v3
 ## Try it
 ```bash
 git clone https://github.com/Megla123/Scream-P100.git && cd Scream-P100/engine-ds4
-ARCH=sm_60 bash build.sh                                   # the engine: ./ds4 (nvcc on the PATH; build it on the machine that runs it)
+ARCH=sm_60 bash build.sh                                   # V4 Flash two-card engine: ./ds4
+MODEL=v41 ARCH=sm_60 bash build.sh                         # V4.1 Flash three-card engine: ./ds41 (nvcc on the PATH)
 
 # the tokenizer, with llama.cpp as a library (tested with commit 18e1bd7, 20 Dec 2026; no CUDA needed)
 git clone https://github.com/ggml-org/llama.cpp ~/llama.cpp && L=~/llama.cpp
@@ -184,7 +204,9 @@ DS4_MTP=/data/ds4/mtp.gguf serve/run_server.sh --port 8080 -c 64k \
     --model /data/ds4/UD-Q2_K_XL/DeepSeek-V4-Flash-UD-Q2_K_XL-00001-of-00003.gguf
 ```
 `python3 serve/test_http.py http://127.0.0.1:8080` then checks it. The server has no password: `--host` opens it to a network, so do that only
-on one you trust.
+on one you trust. For V4.1 on three P100s build with `MODEL=v41` (the commands in the [V4.1 section](#deepseek-v41-flash-upstream-two-card-measurements) already do), pass
+`DS4_ENGRAM=... DS4_MTP=...`, and use the same `serve/run_server.sh --model ...00001-of-00005.gguf`; the engine log should show
+`experts 38.4 GB x 3` and three cards.
 
 ### A longer context
 `-c` sets it when the server starts: `-c 64k` is the default, and `128k`, `256k`, `512k` and `1m` (what the models were made for) are accepted for both
@@ -198,8 +220,8 @@ models. The context takes VRAM from the expert slots, no more RAM:
 | `512k` | 3.4 GiB, 18 % | 1.6 GiB, 13 % (chunks of 8,192) | 🧪 calculated |
 | `1m` | 6.7 GiB, 10 % | 3.1 GiB, 10 % (chunks of 8,192) | 🧪 calculated |
 
-**Beyond 64k nothing has been run on the real models yet**, and the longest prompt read so far had 40,000 tokens; the other rows follow from the sizes
-in the code. Checked was the code itself, on small models with random weights that begin far into a text behind made-up rows (`--runs "... at=P"`): up to
+**The table above is the upstream two-P100 layout; the 3-card port has been run on the real model at ctx 8,192, and a 300-token prompt with chunk pruning.**
+Beyond 64k nothing has been run on the real models yet in either layout, and the longest prompt read upstream had 40,000 tokens; other rows follow from the sizes in the code. Checked was the code itself, on small models with random weights that begin far into a text behind made-up rows (`--runs "... at=P"`): up to
 position 131,072 the indexer's quick selection gave the same logits as a full one, to the bit, and chunks and single windows agreed as closely as near the
 start of a text, for V4 up to 524,288 and for V4.1 up to 262,144.
 
@@ -223,7 +245,7 @@ beside the experts, the engine halves them by itself and says so at the start. I
 | `DS4_CPU_BITS` | 16 | 8: 0 to 6 % faster writing, a CPU expert's error 1.7 % instead of 0.01 % |
 | `DS4_PF_SHARE` / `DS4_PF_THREADS` | 0.36 / the cores | the CPU's part of a long chunk's experts (0: none), and its threads; a slower CPU wants less |
 | `DS4_PF_STAT` | 0 | 1: after each long read, how busy the CPU was. Over 95 %: lower the share, under 80 %: raise it |
-| `DS4_PF_TA` / `DS4_PF_LANES` / `DS4_PF_SPLIT` | 1024 / 2 / 1024 | a chunk's slices; streams a card; from this length on the cards split the tokens |
+| `DS4_PF_TA` / `DS4_PF_LANES` / `DS4_PF_SPLIT` | 1024 / 2 / 1024 | a chunk's slices; streams a card; from this length on the cards split the tokens (V4 two-card; V4.1 keeps all slice tokens on every card) |
 | `DS4_PF_FETCH` | 16 | blocks of the kernel that fetches the CPU's sums past the copy engine (0: a normal copy) |
 | `DS4_PF_CPU` / `DS4_PF_SPEC` | 1.3 / 768 | a pick's cost on the CPU in a chunk shorter than `DS4_PF_SPEC` (0: no CPU there) |
 | `DS4_GUESS` / `DS4_FILL` | 1 / 0 | copies ahead a layer; copies behind for experts the CPU computed |
@@ -231,7 +253,7 @@ beside the experts, the engine halves them by itself and says so at the start. I
 | `DS4_Q5` | 1, `sm_60` builds: 0 | matrices that are Q5_K in the file stay at 6 bits a weight instead of Q8_0's 8.5; the memory goes to expert slots |
 | `DS4_P2P`, `DS4_OUT4`, `DS4_FUSE` | 1 | 0: through host memory; the output in 8 bits; separate join kernels |
 | `DS4_READ_POWER` / `_BASE` / `_CMD` | off / 125 / `sudo -n nvidia-smi -pl` | `W[:MIN]`: raise the cards' power limit to `W` while a prompt read of `MIN`+ tokens (default 4096) runs, back 2 s after (shared marker with the other engines) |
-| `DS4_XWORDS` | 1 | how two cards exchange a window's sums: words that the kernels themselves store and wait for, card to card or, without P2P, through page-locked RAM; 0: copies by the driver |
+| `DS4_XWORDS` | 1 | how cards exchange a window's sums (3 peers on V4.1, 2 on V4): words that the kernels themselves store and wait for, card to card or, without P2P, through page-locked RAM; 0: copies by the driver |
 | `DS4_EFFORT`, `DS4_TEMP`, `DS4_TOP_P` | high, 0.6, 0.95 | the server's defaults (ours, not DeepSeek's recommendation) |
 
 ## What was tried, and what it brought
@@ -285,12 +307,12 @@ instead of 12 to 13. The exchange packs two 24-bit floats a word so that 4 token
 
 ## Not there yet
 - One conversation at a time: the others wait in RAM, or are read again.
-- No pictures. Only `UD-Q2_K_XL` (V4) and `IQ1_M` (V4.1) have been run, V4 on two P100 only.
+- No pictures. Only `UD-Q2_K_XL` (V4, two P100) and `IQ1_M` (V4.1, upstream two P100 and this fork's three P100 at ctx 8,192) have been run.
 - Right after a long prompt writing starts ~10 % slower: its buffers took the place of 1,300 experts, which come back as they are used.
 
 ## Tests
 - `ref/ref_dump.cpp` (llama.cpp's logits) and `tools/cmp.cpp`: the table above. `tools/make_tiny.cpp`: a small synthetic model with every tensor type.
-- `serve/test_engine.py`: replies, going on, going back, a conversation interrupted by others, right and wrong drafts, sampling, STOP. `serve/test_parts.py`: templates, tokens, tool calls.
+- `serve/test_engine.py`: replies, going on, going back, a conversation interrupted by others, right and wrong drafts, sampling, STOP. `serve/test_parts.py`: templates, tokens, tool calls. On the 3-card V4.1 port `test_engine.py` passed 12/12 on the tiny V4.1 model; on the real IQ1_M model with DSpark and 300-token chunk prefill, all correctness checks passed (its degenerate repeated-prompt length check stopped at 11 tokens after the model emitted EOS). `tools/make_tiny.cpp` v41/dspark tiny models were used for `--virtual`, pruning, CPU-plain and path-equivalence checks.
 - `serve/test_http.py`: the server on the real model: arithmetic, a reply in another language, code that runs, a second turn, thinking, a tool call and its result,
   streaming, a client that leaves, a fact in 19,806 tokens (read at 913 tok/s). All passed on 23 Dec 2026 with the draft head on, and with V4.1 Flash and its drafter.
 - `bench/mb_*.cu`, `bench/cpu_*.cpp`: the parts one by one, each with its build line or `-Isrc`.

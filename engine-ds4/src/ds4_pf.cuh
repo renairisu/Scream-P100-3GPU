@@ -552,6 +552,28 @@ __global__ void __launch_bounds__(BN) k_join_own(const float* __restrict__ part,
     }
     hc_write(full, st + t * HC * N, hw + t * HWN, rs + t, eps, red);
 }
+// the same with one peer part a card (3-card V4.1): each card's part as f16 rows (this card's own too), summed in card order
+struct JoinIn { const __half* p[NC] = {}; const float* x[NC] = {}; };
+__global__ void __launch_bounds__(BN) k_join_multi(JoinIn J, const __half* __restrict__ y, const int* __restrict__ row, int r0,
+                                                     float* __restrict__ st, const float* __restrict__ hw, float* __restrict__ rs, float eps) {
+    __shared__ float red[BW];
+    const size_t t = blockIdx.x;
+    const int r = row ? row[t] : -1;
+    float full[PN];
+#pragma unroll
+    for (int j = 0; j < PN; ++j) {
+        const size_t i = t * N + threadIdx.x + BN * j;
+        float v = 0.f;
+#pragma unroll
+        for (int d = 0; d < NC; ++d) {
+            const float term = __half2float(J.p[d][i]) * J.x[d][t];
+            v = d ? v + term : term;
+        }
+        if (r >= 0) v += __half2float(y[(size_t) (r - r0) * N + threadIdx.x + BN * j]);
+        full[j] = v;
+    }
+    hc_write(full, st + t * HC * N, hw + t * HWN, rs + t, eps, red);
+}
 // f16 rows in the products' order (k_rows_half<1>'s): columns 4i + 1 and 4i + 2 change places. grid (values / 1024)
 __global__ void __launch_bounds__(128) k_pairs(const __half* __restrict__ x, __half* __restrict__ o) {
     for (int i = blockIdx.x * 256 + threadIdx.x; i < (int) (blockIdx.x + 1) * 256; i += 128) {
