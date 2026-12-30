@@ -5,7 +5,11 @@
 /build-q35-p5000/
 /build-4x/
 /engine-inkling2/build/
+/engine-m5n/m5n
+/engine-m5n/m5n.new
+/engine-m5n/m5n.log
 /third_party/llama.cpp/
+/mistral-5-nano/
 __pycache__/
 /my-profile*.json
 /results*.json
@@ -19,3 +23,16 @@ __pycache__/
 /engine-mg/serve/mg_vis
 /engine-mg/serve/mg_vis-gpu
 /*.log
+
+# Model weights and local model directories: too large to push (tens of GB)
+*.gguf
+*.safetensors
+*.pt
+*.pth
+*.onnx
+*.part
+/models/
+
+# Local convenience launchers (machine-specific paths/data)
+/start.sh
+/start-250w.sh
