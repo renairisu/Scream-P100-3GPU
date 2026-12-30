@@ -48,3 +48,4 @@ __pycache__/
 /start-250w.sh
 /start-mistral-5.sh
 /start-muse-glimmer.sh
+/start-deepseek-v41.sh
