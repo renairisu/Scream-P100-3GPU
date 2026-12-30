@@ -203,7 +203,7 @@ g++ -O2 -std=c++17 -o mtp_to_gguf tools/mtp_to_gguf.cpp
 DS4_MTP=/data/ds4/mtp.gguf serve/run_server.sh --port 8080 -c 64k \
     --model /data/ds4/UD-Q2_K_XL/DeepSeek-V4-Flash-UD-Q2_K_XL-00001-of-00003.gguf
 ```
-`python3 serve/test_http.py http://127.0.0.1:8080` then checks it. The server has no password: `--host` opens it to a network, so do that only
+The server also serves the Strata web app at `/` (Chat, Monitor and About; vendored from Strata v0.2.9, MIT) with the JSON `/metrics`, `/v1/status`, `/api/requests`, `/settings`, `/config`, `/mcp` and `/load` endpoints it uses; `--no-webui` serves the API only. `python3 serve/test_http.py http://127.0.0.1:8080` then checks it. The server has no password: `--host` opens it to a network, so do that only
 on one you trust. For V4.1 on three P100s build with `MODEL=v41` (the commands in the [V4.1 section](#deepseek-v41-flash-upstream-two-card-measurements) already do), pass
 `DS4_ENGRAM=... DS4_MTP=...`, and use the same `serve/run_server.sh --model ...00001-of-00005.gguf`; the engine log should show
 `experts 38.4 GB x 3` and three cards.
