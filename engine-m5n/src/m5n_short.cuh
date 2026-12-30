@@ -155,6 +155,7 @@ __device__ __forceinline__ void up_few(const PfTile& tl, const uint8_t* base, co
     const uint32_t l4 = lane * 4;
 #pragma unroll
     for (int r = 0; r < 2; ++r) {
+        if (r0 + r >= FEC) break;
         __half2 acc[M];
 #pragma unroll
         for (int m = 0; m < M; ++m) acc[m] = as_h2(0u);
@@ -230,6 +231,8 @@ __global__ void __launch_bounds__(512) k_up_few(PfExp E, const PfTile* __restric
 template <int M>
 __device__ __forceinline__ void dn_few(const PfTile& tl, const uint8_t* base, const int* rows, int n0, const __half2* lut, uint4* ps, const __half* __restrict__ xin,
                                        const float* __restrict__ wsel, float* __restrict__ out) {
+    constexpr int NW = FEC / 512;
+    static_assert(FEC % 512 == 0, "dn_few: 512-column parts");
     const int tid = threadIdx.x, w = tid >> 5, lane = tid & 31;
     const uint32_t* cq = (const uint32_t*) (base + n0 / 2) + lane + (size_t) (w * 512) * DNW;   // rows 8 lane .. + 7 of the part's first column
     const uint2* cs = (const uint2*) (base + DN_QS + n0) + lane + (size_t) (w * 16) * DNW;      // their scales in its first 32 columns
@@ -294,11 +297,11 @@ __device__ __forceinline__ void dn_few(const PfTile& tl, const uint8_t* base, co
 #pragma unroll
     for (int m = 0; m < M; ++m) ps[(w * M + m) * 32 + lane] = make_uint4(h2_bits(acc[m][0]), h2_bits(acc[m][1]), h2_bits(acc[m][2]), h2_bits(acc[m][3]));
     __syncthreads();
-    for (int m = w; m < M; m += 4) {   // warp w adds up picks w, w + 4
+    for (int m = w; m < M; m += NW) {   // warp w adds up picks w, w + NW, ...
         if (m >= tl.n) break;
         __half2 h[4] = {as_h2(0u), as_h2(0u), as_h2(0u), as_h2(0u)};
 #pragma unroll
-        for (int g = 0; g < 4; ++g) {
+        for (int g = 0; g < NW; ++g) {
             const uint4 a = ps[(g * M + m) * 32 + lane];
             h[0] = __hadd2(h[0], as_h2(a.x)), h[1] = __hadd2(h[1], as_h2(a.y)), h[2] = __hadd2(h[2], as_h2(a.z)), h[3] = __hadd2(h[3], as_h2(a.w));
         }
@@ -315,14 +318,14 @@ __device__ __forceinline__ void dn_few(const PfTile& tl, const uint8_t* base, co
 }
 __global__ void __launch_bounds__(128) k_dn_few(PfExp E, const PfTile* __restrict__ tiles, int t0, const __half* __restrict__ xin, const float* __restrict__ wsel,
                                                 float* __restrict__ out) {
+    constexpr int NW = FEC / 512;
     __shared__ __half2 lut[256];
-    __shared__ __align__(16) uint4 ps[4 * FEW * 32];   // [part][pick][lane]
+    __shared__ __align__(16) uint4 ps[NW * FEW * 32];   // [part][pick][lane]
     const PfTile tl = tiles[t0 + blockIdx.x];
     const int tid = threadIdx.x, n0 = blockIdx.y * 256;
     const uint8_t* base = E.base[tl.u] + UP_QS + UP_SC;
     const int* rows = E.rows + tl.o0;
-#pragma unroll
-    for (int i = 0; i < 2; ++i) lut[tid + 128 * i] = __floats2half2_rn(kMx[(tid + 128 * i) & 15], kMx[(tid + 128 * i) >> 4]);
+    for (int i = tid; i < 256; i += blockDim.x) lut[i] = __floats2half2_rn(kMx[i & 15], kMx[i >> 4]);
     if (tl.n == 1) dn_few<1>(tl, base, rows, n0, lut, ps, xin, wsel, out);
     else if (tl.n == 2) dn_few<2>(tl, base, rows, n0, lut, ps, xin, wsel, out);
     else if (tl.n <= 4) dn_few<4>(tl, base, rows, n0, lut, ps, xin, wsel, out);

@@ -1,5 +1,5 @@
 #!/bin/bash
-# build.sh [OUT] : build engine-m5n (Mistral 5 Nano on two P100) with nvcc for sm_60.
+# build.sh [OUT] : build engine-m5n (Mistral 5 Nano on three P100) with nvcc for sm_60.
 #   ARCH=sm_61 bash engine-m5n/build.sh     # Titan Xp and other GP102 / GP104 cards (README.md, "Other cards")
 # The engine knows what it was built for: only an sm_60 build reads prompts in FP16 by default (serve/run_server.sh).
 # Guarded like q4e's gradi.sh: no build under 30 GiB free RAM, and nvcc stops when MemAvailable falls under 20 GiB.

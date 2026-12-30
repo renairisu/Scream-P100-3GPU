@@ -177,16 +177,18 @@ __global__ void __launch_bounds__(1024) k_join_w(const float* __restrict__ part,
     __shared__ float red[32];
     const unsigned k = X.cnt[0];
     const int t = blockIdx.x, x = threadIdx.x;
-    unsigned long long* s = X.send + (size_t) (k % XR8) * XS + (size_t) t * N;
+    const size_t at = (size_t) (k % XR8) * XS + (size_t) t * N;
     const float* p = part + (size_t) t * N;
     float mine[3];
 #pragma unroll
     for (int j = 0; j < 3; ++j) {
         const int i = x + 1024 * j;
         mine[j] = p[i];
-        s[i] = ((unsigned long long) (k + 1) << 32) | __float_as_uint(mine[j]);
+        const unsigned long long w = ((unsigned long long) (k + 1) << 32) | __float_as_uint(mine[j]);
+#pragma unroll
+        for (int d = 0; d < NC; ++d)
+            if (d != c) X.send[d][at + i] = w;
     }
-    const volatile unsigned long long* o = X.recv + (size_t) (k % XR8) * XS + (size_t) t * N;
     float* sb = st + (size_t) t * HCS * N;
     float sv[3][HCS];
     const float m00 = mix[0], m01 = mix[1], m02 = mix[2], m10 = mix[3], m11 = mix[4], m12 = mix[5], m20 = mix[6], m21 = mix[7], m22 = mix[8];
@@ -194,8 +196,11 @@ __global__ void __launch_bounds__(1024) k_join_w(const float* __restrict__ part,
 #pragma unroll
     for (int j = 0; j < 3; ++j) {
         const int i = x + 1024 * j;
-        const float theirs = x_wait(o, i, k);
-        const float full = c == 0 ? mine[j] + theirs : theirs + mine[j];
+        float pv[NC]; pv[c] = mine[j];
+#pragma unroll
+        for (int d = 0; d < NC; ++d)
+            if (d != c) pv[d] = x_wait(X.recv[d] + at, i, k);
+        const float full = sum_cards(pv);
         const float a = sb[i], b = sb[N + i], cc = sb[2 * N + i];
         sv[j][0] = fmaf(h0, full, fmaf(m02, cc, fmaf(m01, b, m00 * a)));
         sv[j][1] = fmaf(h1, full, fmaf(m12, cc, fmaf(m11, b, m10 * a)));
@@ -224,9 +229,16 @@ __global__ void __launch_bounds__(768) k_join_lat_w(const float* __restrict__ y,
     float mine = yt[i];
 #pragma unroll
     for (int p = 1; p < TK; ++p) mine += yt[(size_t) p * LAT + i];
-    X.send[(size_t) (k % XR8) * XS + (size_t) t * N + i] = ((unsigned long long) (k + 1) << 32) | __float_as_uint(mine);
-    const float theirs = x_wait(X.recv + (size_t) (k % XR8) * XS + (size_t) t * N, i, k);
-    const float full = c == 0 ? mine + theirs : theirs + mine;
+    const size_t at = (size_t) (k % XR8) * XS + (size_t) t * N;
+    const unsigned long long w = ((unsigned long long) (k + 1) << 32) | __float_as_uint(mine);
+#pragma unroll
+    for (int d = 0; d < NC; ++d)
+        if (d != c) X.send[d][at + i] = w;
+    float pv[NC]; pv[c] = mine;
+#pragma unroll
+    for (int d = 0; d < NC; ++d)
+        if (d != c) pv[d] = x_wait(X.recv[d] + at, i, k);
+    const float full = sum_cards(pv);
     const float sc = rsqrtf(block_sum(fmaf(full, full, 0.f), red) / LAT + eps);
     latn[(size_t) t * LAT + i] = full * sc * rn[i];
 }
@@ -277,21 +289,26 @@ __global__ void __launch_bounds__(1024) k_mtp_join(const float* __restrict__ par
     __shared__ float red[32];
     const unsigned k = X.cnt[0];
     const int t = blockIdx.x, x = threadIdx.x;
-    unsigned long long* s = X.send + (size_t) (k % XR8) * XS + (size_t) t * N;
+    const size_t at = (size_t) (k % XR8) * XS + (size_t) t * N;
     const float* p = part + (size_t) t * N;
     float mine[3], v[3];
 #pragma unroll
     for (int j = 0; j < 3; ++j) {
         const int i = x + 1024 * j;
         mine[j] = p[i];
-        s[i] = ((unsigned long long) (k + 1) << 32) | __float_as_uint(mine[j]);
+        const unsigned long long w = ((unsigned long long) (k + 1) << 32) | __float_as_uint(mine[j]);
+#pragma unroll
+        for (int d = 0; d < NC; ++d)
+            if (d != c) X.send[d][at + i] = w;
     }
-    const volatile unsigned long long* o = X.recv + (size_t) (k % XR8) * XS + (size_t) t * N;
 #pragma unroll
     for (int j = 0; j < 3; ++j) {
         const int i = x + 1024 * j;
-        const float theirs = x_wait(o, i, k);
-        const float full = c == 0 ? mine[j] + theirs : theirs + mine[j];
+        float pv[NC]; pv[c] = mine[j];
+#pragma unroll
+        for (int d = 0; d < NC; ++d)
+            if (d != c) pv[d] = x_wait(X.recv[d] + at, i, k);
+        const float full = sum_cards(pv);
         v[j] = base[(size_t) t * N + i] + full;
         res[(size_t) t * N + i] = v[j];
     }
@@ -525,12 +542,17 @@ __global__ void __launch_bounds__(256) k_exp_down_W(PfExp E, const PfTile* __res
     const PfTile tl = tiles[blockIdx.x];
     const int lane = threadIdx.x & 31, r0 = (blockIdx.y * (blockDim.x >> 5) + (threadIdx.x >> 5)) * RPW;
     const uint8_t* base = E.base[tl.u] + UP_QS + UP_SC;
+    const bool on2 = lane + 32 < DNB;
     int row[M];
     float xa[M][32], xb[M][32], wk[M];
 #pragma unroll
     for (int m = 0; m < M; ++m) {
         row[m] = E.rows[tl.o0 + m], wk[m] = wsel[row[m]];
-        load_x32<2>(xa[m], eh + (size_t) row[m] * FEC + 32 * lane), load_x32<2>(xb[m], eh + (size_t) row[m] * FEC + 32 * (lane + 32));
+        load_x32<2>(xa[m], eh + (size_t) row[m] * FEC + 32 * lane);
+        if (on2) load_x32<2>(xb[m], eh + (size_t) row[m] * FEC + 32 * (lane + 32));
+        else
+#pragma unroll
+            for (int i = 0; i < 32; ++i) xb[m][i] = 0.f;
     }
     const uint4* qs = (const uint4*) base + (size_t) r0 * DNB + lane;
     const uint8_t* sc = base + DN_QS + (size_t) r0 * DNB + lane;
@@ -540,8 +562,8 @@ __global__ void __launch_bounds__(256) k_exp_down_W(PfExp E, const PfTile* __res
         uint32_t e[4];
 #pragma unroll
         for (int j = 0; j < 2; ++j) {
-            q[2 * j] = __ldg(qs + (size_t) (g + j) * DNB), q[2 * j + 1] = __ldg(qs + (size_t) (g + j) * DNB + 32);
-            e[2 * j] = __ldg(sc + (size_t) (g + j) * DNB), e[2 * j + 1] = __ldg(sc + (size_t) (g + j) * DNB + 32);
+            q[2 * j] = __ldg(qs + (size_t) (g + j) * DNB), q[2 * j + 1] = on2 ? __ldg(qs + (size_t) (g + j) * DNB + 32) : make_uint4(0, 0, 0, 0);
+            e[2 * j] = __ldg(sc + (size_t) (g + j) * DNB), e[2 * j + 1] = on2 ? __ldg(sc + (size_t) (g + j) * DNB + 32) : 0u;
         }
 #pragma unroll
         for (int j = 0; j < 2; ++j) {

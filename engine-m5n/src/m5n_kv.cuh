@@ -3,8 +3,8 @@
 //   the rows in RAM (M5N_KVRAM): every block's K and V rows in page-locked RAM, on each card a ring cache of the rows used lately (first
 //   in, first out; 300 written tokens at 224k name only 22,000-52,000 different positions a block). k_row_map: a list's positions as slots
 //   of the ring, the missing ones listed; k_row_in: those rows over PCIe.
-//   the search in two halves (M5N_IDXS): each card scores its half of the positions and takes its ITOP best (k_cand), the two lists meet
-//   (k_top2): the ITOP best of both, ties to the earlier positions: the list both cards had made alone. The same bits throughout
+//   the search in three shares (M5N_IDXS): each card scores a third of the positions and takes its ITOP best (k_cand), the three lists
+//   meet (k_top3): the ITOP best, ties to the earlier card and position: the list all cards had made alone. The same bits throughout
 #pragma once
 #include "m5n_att.cuh"
 
@@ -157,28 +157,33 @@ __global__ void __launch_bounds__(256) k_sel_list(const float* __restrict__ scor
         off += tot, tie += tt;
     }
 }
-// ------------------------------------------------------------------ the two lists: 8-byte words, the score's order-preserving key over 12 bits of the
-// exchange's number q and 20 bits of the position. The other card's memory (or mapped host memory) takes a copy, LX lists in turn
+// ------------------------------------------------------------------ the NC lists (card 0 first, ties to the earlier card and position): 8-byte words,
+// the score's order-preserving key over 12 bits of the exchange's number q and 20 bits of the position. Each card's
+// own list is lm and it sends a copy to both other cards' inbox regions, LX lists in turn.
 constexpr int LX = 4;
 static_assert(LX >= TWMAX, "a window's lists are all on their way at once");
 __global__ void k_cand(const int* __restrict__ list, const float* __restrict__ score, int p0, unsigned q, unsigned long long* __restrict__ mine,
-                       unsigned long long* __restrict__ other) {
+                       unsigned long long* __restrict__ other0, unsigned long long* __restrict__ other1) {
     const int i = blockIdx.x * blockDim.x + threadIdx.x;
     if (i >= ITOP) return;
     const unsigned long long v = (unsigned long long) fkey(score[list[i]]) << 32 | (q & 0xfffu) << 20 | (unsigned) (p0 + list[i]);
-    mine[i] = v, other[i] = v;
+    mine[i] = v, other0[i] = v, other1[i] = v;
 }
-// the ITOP largest keys of two lists of ITOP (a: the earlier positions, b: the later ones, each ascending), ties to the earlier positions; their
-// positions in ascending order (pick_keys). One block of 1024; it waits for the list still on its way
-__global__ void __launch_bounds__(1024) k_top2(const volatile unsigned long long* a, const volatile unsigned long long* b, unsigned q, int* __restrict__ list) {
-    constexpr int M = 2 * ITOP / 1024;
+// the ITOP largest keys of NC lists of ITOP (in card order, each ascending), ties to the earlier card/position; their
+// positions in ascending order (pick_keys). One block of 1024; it waits for the lists still on their way
+__global__ void __launch_bounds__(1024) k_top3(const volatile unsigned long long* l0, const volatile unsigned long long* l1,
+                                               const volatile unsigned long long* l2, unsigned q, int* __restrict__ list) {
+    constexpr int M = NC * ITOP / 1024;
+    constexpr int R = ITOP / 1024;
     __shared__ unsigned h[2048], ws[M][32], tot[M], st[2];
     const int t = threadIdx.x;
     unsigned key[M], pos[M];
     int at[M];
+    const volatile unsigned long long* src[NC] = {l0, l1, l2};
 #pragma unroll
     for (int i = 0; i < M; ++i) {
-        const volatile unsigned long long* p = i < M / 2 ? a + i * 1024 + t : b + (i - M / 2) * 1024 + t;
+        const int li = i / R, off = (i % R) * 1024 + t;
+        const volatile unsigned long long* p = src[li] + off;
         unsigned long long v = *p;
         if ((((unsigned) v) >> 20) != (q & 0xfffu)) {
             const long long t0 = clock64();

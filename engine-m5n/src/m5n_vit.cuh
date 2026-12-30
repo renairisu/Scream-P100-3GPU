@@ -1,4 +1,4 @@
-// m5n_vit.cuh (24 Dec 2026): Mistral 5 Nano's picture encoder (the mmproj GGUF, projector "pixtral") on the two cards. Until now llama.cpp's mtmd ran
+// m5n_vit.cuh (24 Dec 2026): Mistral 5 Nano's picture encoder (the mmproj GGUF, projector "pixtral") on the cards. Until now llama.cpp's mtmd ran
 // it on the CPU: ~60 ms a row, 24 s for a 644x504 picture.
 //   30 blocks of width 2,048: RMS norms, 16 heads with rotary positions in 2D, a gated SiLU feed-forward part of 6,144; then 2x2 patches merged to
 //   one row, a two-layer GELU projector to the model's 3,072, an [IMG_BREAK] row after each row of the grid but the last
@@ -6,7 +6,7 @@
 // CPU path rounds the activations to 8 bits for its Q8_0 products, which moves a row by 2 % (median); against mtmd with the same weights stored as F32
 // these rows are 0.08 % off, as far as mtmd's own two attention paths (K and V in FP16 or in F32) are from each other.
 // The weights stay in RAM (page-locked, 1.8 GB, read from the file with the first picture) and cross PCIe a block at a time; the rows between
-// blocks lie in expert slots borrowed for the picture. Each card takes half of the grid's rows; they exchange the K and V rows in every block
+// blocks lie in expert slots borrowed for the picture. Each card takes its share of the grid's rows; they exchange the K and V rows in every block
 #pragma once
 #include "gguf_min.hpp"
 #include "m5n_ram.cuh"
@@ -113,7 +113,7 @@ __global__ void __launch_bounds__(256) k_vmerge(const float* __restrict__ x, int
 struct Mat {
     size_t off = 0, bytes = 0;   // in the block's bytes
     int rows = 0, cols = 0;
-    bool q8 = false;
+    bool q8 = false, bf16 = false;
 };
 struct Vit {
     q4e::GgufMin g;
@@ -141,10 +141,11 @@ struct Vit {
         Blk* B = nullptr;
         const auto add = [&](const std::string& name, int rows, int cols) {
             const q4e::GTensor& t = g.t(name);
-            if (t.ne[0] * t.ne[1] * t.ne[2] * t.ne[3] != (int64_t) rows * cols || (t.type != q4e::G_F32 && t.type != q4e::G_Q8_0))
+            if (t.ne[0] * t.ne[1] * t.ne[2] * t.ne[3] != (int64_t) rows * cols ||
+                (t.type != q4e::G_F32 && t.type != q4e::G_Q8_0 && t.type != q4e::G_BF16))
                 throw std::runtime_error("m5n: " + name + "'s shape or type");
             Mat m;
-            m.off = B->n, m.bytes = t.nbytes, m.rows = rows, m.cols = cols, m.q8 = t.type == q4e::G_Q8_0;
+            m.off = B->n, m.bytes = t.nbytes, m.rows = rows, m.cols = cols, m.q8 = t.type == q4e::G_Q8_0, m.bf16 = t.type == q4e::G_BF16;
             parts.push_back({&t, ram_n + m.off});
             B->n += (m.bytes + 255) / 256 * 256;
             wmax = std::max(wmax, (size_t) rows * cols);
@@ -196,7 +197,7 @@ struct Vit {
         float *K = nullptr, *V = nullptr, *hin = nullptr, *hout = nullptr;
         size_t hin_n = 0, hout_n = 0;
         float2* cs = nullptr;   // page-locked [position][64 pairs]
-    } dv[2];
+    } dv[NC];
     static constexpr int PMAX = 128;   // rows or columns of patches (1,540 pixels are 110)
     void setup(int c) {
         Dev& d = dv[c];
@@ -222,11 +223,14 @@ struct Vit {
         if (m.q8) {
             k_vq8<<<4096, 256, 0, d.st>>>(b + m.off, (size_t) m.rows * m.cols, w32);
             W = w32;
+        } else if (m.bf16) {
+            k_bf16_f32<<<4096, 256, 0, d.st>>>(reinterpret_cast<const uint16_t*>(b + m.off), (size_t) m.rows * m.cols, w32);
+            W = w32;
         }
         if (cublasSgemm(d.cb, CUBLAS_OP_T, CUBLAS_OP_N, m.rows, T, m.cols, &one, W, m.cols, X, m.cols, &zero, Y, m.rows) != CUBLAS_STATUS_SUCCESS)
             throw std::runtime_error("m5n: cublasSgemm failed (a picture)");
     }
-    // the picture's half on card c of nc (both threads at the same time; meet(): both have come this far). pix: gy * 14 rows of gx * 14 pixels, 3 floats
+    // card c's share of the picture on nc cards (all threads at the same time; meet(): all have come this far). pix: gy * 14 rows of gx * 14 pixels, 3 floats
     // each (normalized); out: the picture's rows, (gx / 2) (gy / 2) + gy / 2 - 1 of OUT floats; mem: need(T, P) bytes on the card
     void run(int c, int nc, const float* pix, int gx, int gy, float* out, uint8_t* mem, const std::function<void()>& meet) {
         CK(cudaSetDevice(c));
@@ -281,16 +285,21 @@ struct Vit {
             mul(d, w, B.q, w32, h, T, q), mul(d, w, B.k, w32, h, T, k), mul(d, w, B.v, w32, h, T, v);
             k_vrope<<<T, 512, 0, d.st>>>(q, cs, t0, gx);
             k_vrope<<<T, 512, 0, d.st>>>(k, cs, t0, gx);
-            if (nc > 1) {   // my K and V rows to the other card, once it is through with the ones of the block before
-                Dev& e = dv[1 - c];
+            if (nc > 1) {   // my K and V rows to every other card, once it is through with the block before
                 meet();
-                CK(cudaStreamWaitEvent(d.st, e.used, 0));
+                for (int peer = 0; peer < nc; ++peer)
+                    if (peer != c) CK(cudaStreamWaitEvent(d.st, dv[peer].used, 0));
                 const size_t n = (size_t) T * D * 4;
-                CK(cudaMemcpyPeerAsync(e.K + (size_t) t0 * D, 1 - c, k, c, n, d.st));   // (without P2P the driver goes through the host, setup_x8)
-                CK(cudaMemcpyPeerAsync(e.V + (size_t) t0 * D, 1 - c, v, c, n, d.st));
+                for (int peer = 0; peer < nc; ++peer)
+                    if (peer != c) {
+                        Dev& e = dv[peer];
+                        CK(cudaMemcpyPeerAsync(e.K + (size_t) t0 * D, peer, k, c, n, d.st));   // (without P2P the driver goes through the host, setup_x8)
+                        CK(cudaMemcpyPeerAsync(e.V + (size_t) t0 * D, peer, v, c, n, d.st));
+                    }
                 CK(cudaEventRecord(d.sent, d.st));
-                meet();   // (both events have been waited for by the time either is recorded again: a meeting lies between)
-                CK(cudaStreamWaitEvent(d.st, e.sent, 0));
+                meet();
+                for (int peer = 0; peer < nc; ++peer)
+                    if (peer != c) CK(cudaStreamWaitEvent(d.st, dv[peer].sent, 0));
             }
             for (int i0 = 0; i0 < T; i0 += SR) {
                 const int n = std::min(SR, T - i0);
@@ -331,8 +340,10 @@ struct Vit {
             if (y + 1 < my) std::memcpy(r + (size_t) cx * OUT, brk.data(), OUT * 4);
         }
     }
-    static const char* bad_grid(int gx, int gy) {
-        return gx < MG || gy < 2 * MG || gx > PMAX || gy > PMAX || gx % MG || gy % MG ? "a grid of patches this encoder does not take" : nullptr;
+    static const char* bad_grid(int gx, int gy, int nc) {
+        if (gx < MG || gy < 2 * MG || gx > PMAX || gy > PMAX || gx % MG || gy % MG) return "a grid of patches this encoder does not take";
+        if (gy / MG < nc) return "a grid with fewer rows than cards (use the CPU path)";
+        return nullptr;
     }
     static int rows_of(int gx, int gy) { return gx / MG * (gy / MG) + gy / MG - 1; }
 };

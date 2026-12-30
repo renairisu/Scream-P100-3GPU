@@ -16,7 +16,7 @@ constexpr size_t PARK_KB = (size_t) PARK_POS * HD * 2, PARK_IB = (size_t) PARK_P
 struct Park {
     struct Mem {   // back on the pool's free list when the last user lets go
         uint8_t* p;
-        int kind;   // 0 a piece of rows, 1 a snapshot (both cards' states, one after the other)
+        int kind;   // 0 a piece of rows, 1 a snapshot (all cards' states, one after the other)
         Park* pool;
         ~Mem() { pool->spare[kind].push_back(p); }
     };
@@ -112,7 +112,7 @@ struct Stage {
         std::vector<Copy> copy;
     };
     uint8_t* b[2]{};
-    cudaEvent_t ev[2][2]{};
+    cudaEvent_t ev[2][NC]{};
     void setup(size_t n) {
         for (int i = 0; i < 2; ++i) CK(cudaHostAlloc((void**) &b[i], n, cudaHostAllocPortable));
         for (int c = 0; c < NC; ++c) {
@@ -120,7 +120,7 @@ struct Stage {
             for (int i = 0; i < 2; ++i) CK(cudaEventCreateWithFlags(&ev[i][c], cudaEventDisableTiming));
         }
     }
-    // save: from the cards into the pieces; else back (bytes that both cards take pass through RAM once). st: the cards' streams; the caller waits for them
+    // save: from the cards into the pieces; else back (bytes that every card takes pass through RAM once). st: the cards' streams; the caller waits for them
     void run(const std::vector<Part>& parts, bool save, const std::function<cudaStream_t(int)>& st) {
         RamCopy rc;
         const auto cards = [&](size_t i) {
@@ -140,7 +140,7 @@ struct Stage {
         const auto ram = [&](size_t i) {
             const auto& L = parts[i].copy;
             for (size_t j = 0; j < L.size(); ++j) {
-                if (j && L[j - 1].o == L[j].o) continue;   // (the other card's copy of the same bytes)
+                if (j && L[j - 1].o == L[j].o) continue;   // (another card's copy of the same bytes)
                 uint8_t *h = b[i & 1] + L[j].o, *p = parts[i].p + L[j].o;
                 rc.add(save ? p : h, save ? h : p, L[j].n);
             }

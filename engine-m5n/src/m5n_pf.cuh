@@ -94,18 +94,21 @@ __global__ void __launch_bounds__(1024) k_hc_read_T(const float* __restrict__ st
 __global__ void __launch_bounds__(1024) k_join_T(const float* __restrict__ part, const float* __restrict__ other, int c, float* __restrict__ st,
                                                  const float* __restrict__ mix, const float* __restrict__ hw, HcRd r1, HcRd r2, float eps) {
     __shared__ float red[32];
-    const int t = blockIdx.x;
+    const int t = blockIdx.x, T = gridDim.x;
     float* s = st + (size_t) t * HCS * N;
     const float* p = part + (size_t) t * N;
-    const float* o = other + (size_t) t * N;
     float sv[3][HCS];
     const float m00 = mix[0], m01 = mix[1], m02 = mix[2], m10 = mix[3], m11 = mix[4], m12 = mix[5], m20 = mix[6], m21 = mix[7], m22 = mix[8];
     const float h0 = hw[0], h1 = hw[1], h2 = hw[2];
 #pragma unroll
     for (int j = 0; j < 3; ++j) {
         const int i = threadIdx.x + 1024 * j;
-        const float mine = p[i], theirs = o[i];
-        const float full = c == 0 ? mine + theirs : theirs + mine;
+        float vals[NC];
+        vals[c] = p[i];
+#pragma unroll
+        for (int d = 0; d < NC; ++d)
+            if (d != c) vals[d] = other[(size_t) (d * T + t) * N + i];
+        const float full = sum_cards(vals);
         const float a = s[i], b = s[N + i], cc = s[2 * N + i];
         sv[j][0] = fmaf(h0, full, fmaf(m02, cc, fmaf(m01, b, m00 * a)));
         sv[j][1] = fmaf(h1, full, fmaf(m12, cc, fmaf(m11, b, m10 * a)));
@@ -125,11 +128,12 @@ __global__ void __launch_bounds__(1024) k_join_T(const float* __restrict__ part,
 }
 // k_join_T with f16 partials (M5N_PF_HALF): this card's part = a0 (+ a1), the other's = b0 (+ b1), each addend a Hgemm's output as
 // it is, added in f32
-__global__ void __launch_bounds__(1024) k_join_H(const __half* __restrict__ a0, const __half* __restrict__ a1, const __half* __restrict__ b0,
-                                                 const __half* __restrict__ b1, float* __restrict__ st, const float* __restrict__ mix,
+__global__ void __launch_bounds__(1024) k_join_H(const __half* __restrict__ a0, const __half* __restrict__ a1,
+                                                 const __half* __restrict__ peers, const __half* __restrict__ peers2, int c,
+                                                 float* __restrict__ st, const float* __restrict__ mix,
                                                  const float* __restrict__ hw, HcRd r1, HcRd r2, float eps) {
     __shared__ float red[32];
-    const int t = blockIdx.x;
+    const int t = blockIdx.x, T = gridDim.x;
     float* s = st + (size_t) t * HCS * N;
     float sv[3][HCS];
     const float m00 = mix[0], m01 = mix[1], m02 = mix[2], m10 = mix[3], m11 = mix[4], m12 = mix[5], m20 = mix[6], m21 = mix[7], m22 = mix[8];
@@ -138,9 +142,17 @@ __global__ void __launch_bounds__(1024) k_join_H(const __half* __restrict__ a0, 
     for (int j = 0; j < 3; ++j) {
         const int i = threadIdx.x + 1024 * j;
         const size_t k = (size_t) t * N + i;
-        float mine = __half2float(a0[k]), theirs = __half2float(b0[k]);
-        if (a1) mine += __half2float(a1[k]), theirs += __half2float(b1[k]);
-        const float full = mine + theirs;
+        float vals[NC];
+        vals[c] = __half2float(a0[k]);
+        if (a1) vals[c] += __half2float(a1[k]);
+#pragma unroll
+        for (int d = 0; d < NC; ++d) {
+            if (d == c) continue;
+            const size_t at = (size_t) (d * T + t) * N + i;
+            vals[d] = peers ? __half2float(peers[at]) : 0.f;
+            if (peers2) vals[d] += __half2float(peers2[at]);
+        }
+        const float full = sum_cards(vals);
         const float a = s[i], b = s[N + i], cc = s[2 * N + i];
         sv[j][0] = fmaf(h0, full, fmaf(m02, cc, fmaf(m01, b, m00 * a)));
         sv[j][1] = fmaf(h1, full, fmaf(m12, cc, fmaf(m11, b, m10 * a)));
@@ -171,9 +183,13 @@ __global__ void __launch_bounds__(768) k_lat_sum_T(const float* __restrict__ y, 
 __global__ void __launch_bounds__(768) k_lat_norm_T(const float* __restrict__ mine, const float* __restrict__ other, int c, const float* __restrict__ rn,
                                                     float* __restrict__ latn, float eps) {
     __shared__ float red[32];
-    const int t = blockIdx.x, i = threadIdx.x;
-    const float a = mine[(size_t) t * LAT + i], b = other[(size_t) t * LAT + i];
-    const float full = c == 0 ? a + b : b + a;
+    const int t = blockIdx.x, T = gridDim.x, i = threadIdx.x;
+    float vals[NC];
+    vals[c] = mine[(size_t) t * LAT + i];
+#pragma unroll
+    for (int d = 0; d < NC; ++d)
+        if (d != c) vals[d] = other[(size_t) (d * T + t) * LAT + i];
+    const float full = sum_cards(vals);
     const float sc = rsqrtf(block_sum(fmaf(full, full, 0.f), red) / LAT + eps);
     latn[(size_t) t * LAT + i] = full * sc * rn[i];
 }
@@ -979,14 +995,14 @@ __device__ __forceinline__ __half2 as_h2(uint32_t u) { return *(__half2*) &u; }
 constexpr int A5K = 256;
 __global__ void __launch_bounds__(128) k_attn5_s(const float* __restrict__ ay, const __half* __restrict__ K, const int* __restrict__ list, int p0,
                                                    float scale, float* __restrict__ S) {
-    static_assert(QHC == 8 && HD == 256, "k_attn5: 8 heads of 256");
     __shared__ __align__(16) float xs[16][QHC + 4];
     __shared__ __align__(16) float ws[16][A5K + 4];
     const int i0 = blockIdx.x * A5K, tok = blockIdx.y, t = threadIdx.x;
     const int n = p0 + tok + 1, m = n > ITOP ? ITOP : n;
     float* out = S + ((size_t) tok * QHC) * ITOP;
     if (i0 >= m) return;
-    const float* qr = ay + (size_t) tok * AROWS_C + (t & 7) * HD + (t >> 3);
+    const int qh = t & 7, qd = t >> 3;
+    const float* qr = qh < QHC ? ay + (size_t) tok * AROWS_C + qh * HD + qd : nullptr;
     const uint4* kr[2];
     uint4 a[2], b[2];
 #pragma unroll
@@ -995,7 +1011,7 @@ __global__ void __launch_bounds__(128) k_attn5_s(const float* __restrict__ ay, c
         kr[r] = (const uint4*) (K + (size_t) (i < m ? (n > ITOP ? list[(size_t) tok * ITOP + i] : i) : 0) * HD);
         a[r] = __ldg(kr[r]), b[r] = __ldg(kr[r] + 1);
     }
-    float x = qr[0];
+    float x = qr ? qr[0] : 0.f;
     float acc[8][2] = {};
     for (int s = 0; s < HD / 16; ++s) {
         __syncthreads();
@@ -1008,25 +1024,24 @@ __global__ void __launch_bounds__(128) k_attn5_s(const float* __restrict__ ay, c
                 ws[2 * j][t + 128 * r] = f.x, ws[2 * j + 1][t + 128 * r] = f.y;
             }
         }
-        xs[t >> 3][t & 7] = x;
+        xs[qd][qh] = x;
         __syncthreads();
         if (s + 1 < HD / 16) {
 #pragma unroll
             for (int r = 0; r < 2; ++r) a[r] = __ldg(kr[r] + 2 * s + 2), b[r] = __ldg(kr[r] + 2 * s + 3);
-            x = qr[(s + 1) * 16];
+            if (qr) x = qr[(s + 1) * 16];
         }
 #pragma unroll
         for (int d = 0; d < 16; ++d) {
-            const float4 q0 = *(const float4*) &xs[d][0], q1 = *(const float4*) &xs[d][4];
-            const float q[8] = {q0.x, q0.y, q0.z, q0.w, q1.x, q1.y, q1.z, q1.w};
+            const float* q = &xs[d][0];
             const float2 k = *(const float2*) &ws[d][2 * t];
 #pragma unroll
-            for (int h = 0; h < 8; ++h) acc[h][0] = fmaf(q[h], k.x, acc[h][0]), acc[h][1] = fmaf(q[h], k.y, acc[h][1]);
+            for (int h = 0; h < QHC; ++h) acc[h][0] = fmaf(q[h], k.x, acc[h][0]), acc[h][1] = fmaf(q[h], k.y, acc[h][1]);
         }
     }
     const int i = i0 + 2 * t;
 #pragma unroll
-    for (int h = 0; h < 8; ++h) *(float2*) (out + (size_t) h * ITOP + i) = make_float2(i < m ? acc[h][0] * scale : -INFINITY, i + 1 < m ? acc[h][1] * scale : -INFINITY);
+    for (int h = 0; h < QHC; ++h) *(float2*) (out + (size_t) h * ITOP + i) = make_float2(i < m ? acc[h][0] * scale : -INFINITY, i + 1 < m ? acc[h][1] * scale : -INFINITY);
 }
 __global__ void __launch_bounds__(256) k_attn5_e(float* __restrict__ S, int p0, float* __restrict__ sum) {
     __shared__ float red[32];
@@ -1055,20 +1070,20 @@ __global__ void __launch_bounds__(256) k_attn5_e(float* __restrict__ S, int p0, 
 }
 __global__ void __launch_bounds__(128) k_attn5_v(const float* __restrict__ S, const float* __restrict__ sum, const __half* __restrict__ V,
                                                 const int* __restrict__ list, int p0, float* __restrict__ ao) {
-    __shared__ __align__(16) float xs[16][QHC + 4];
+    __shared__ __align__(16) float xsp[16][QHC + 4];
     __shared__ __align__(16) float ws[16][HD + 4];
     const int tok = blockIdx.x, t = threadIdx.x, lane = t & 31, w = t >> 5;
     const int n = p0 + tok + 1, m = n > ITOP ? ITOP : n, ns = (m + 15) / 16;
     const bool sel = n > ITOP;
     const float* e = S + ((size_t) tok * QHC) * ITOP;
     const int* L = list + (size_t) tok * ITOP;
-    const int d0 = lane * 8;   // a thread's loads a step: 8 dimensions (16 B) of 4 keys' V rows
+    const int d0 = lane * 8;
     auto pos = [&](int i) { return (size_t) (i < m ? (sel ? L[i] : i) : 0) * HD + d0; };
     uint4 a[4];
 #pragma unroll
     for (int j = 0; j < 4; ++j) a[j] = __ldg((const uint4*) (V + pos(w + 4 * j)));
     const int xh = t & 7, xk = t >> 3;
-    float x = e[(size_t) xh * ITOP + xk];
+    float x = xh < QHC ? e[(size_t) xh * ITOP + xk] : 0.f;
     float acc[8][2] = {};
     for (int s = 0; s < ns; ++s) {
         __syncthreads();
@@ -1078,25 +1093,24 @@ __global__ void __launch_bounds__(128) k_attn5_v(const float* __restrict__ S, co
             float* q = &ws[w + 4 * j][d0];
             *(float4*) q = make_float4(f0.x, f0.y, f1.x, f1.y), *(float4*) (q + 4) = make_float4(f2.x, f2.y, f3.x, f3.y);
         }
-        xs[xk][xh] = x;
+        xsp[xk][xh] = x;
         __syncthreads();
         if (s + 1 < ns) {
             const int i = (s + 1) * 16;
 #pragma unroll
             for (int j = 0; j < 4; ++j) a[j] = __ldg((const uint4*) (V + pos(i + w + 4 * j)));
-            x = e[(size_t) xh * ITOP + i + xk];
+            if (xh < QHC) x = e[(size_t) xh * ITOP + i + xk];
         }
 #pragma unroll
         for (int k = 0; k < 16; ++k) {
-            const float4 q0 = *(const float4*) &xs[k][0], q1 = *(const float4*) &xs[k][4];
-            const float q[8] = {q0.x, q0.y, q0.z, q0.w, q1.x, q1.y, q1.z, q1.w};
+            const float* q = &xsp[k][0];
             const float2 v = *(const float2*) &ws[k][2 * t];
 #pragma unroll
-            for (int h = 0; h < 8; ++h) acc[h][0] = fmaf(q[h], v.x, acc[h][0]), acc[h][1] = fmaf(q[h], v.y, acc[h][1]);
+            for (int h = 0; h < QHC; ++h) acc[h][0] = fmaf(q[h], v.x, acc[h][0]), acc[h][1] = fmaf(q[h], v.y, acc[h][1]);
         }
     }
 #pragma unroll
-    for (int h = 0; h < 8; ++h) {
+    for (int h = 0; h < QHC; ++h) {
         const float su = sum[(size_t) tok * QHC + h];
         *(float2*) (ao + ((size_t) tok * QHC + h) * HD + 2 * t) = make_float2(acc[h][0] / su, acc[h][1] / su);
     }
@@ -1212,10 +1226,12 @@ __global__ void __launch_bounds__(NW * 32) k_exp_down_T(PfExp E, const PfTile* _
         pw[pi] = pi < tl.n ? wsel[prow[pi]] : 0.f;
     }
     const int rspan = LAT / gridDim.y, rbeg = blockIdx.y * rspan;
+    const bool on2 = lane + 32 < DNB;
     for (int r = rbeg + wp; r < rbeg + rspan; r += NW) {
-        float wa[32], wb[32];
-        const uint4 qa = __ldg((const uint4*) base + (size_t) r * DNB + lane), qb = __ldg((const uint4*) base + (size_t) r * DNB + lane + 32);
-        const uint32_t ea = __ldg(base + DN_QS + (size_t) r * DNB + lane), eb = __ldg(base + DN_QS + (size_t) r * DNB + lane + 32);
+        float wa[32], wb[32] = {};
+        const uint4 qa = __ldg((const uint4*) base + (size_t) r * DNB + lane);
+        const uint4 qb = on2 ? __ldg((const uint4*) base + (size_t) r * DNB + lane + 32) : make_uint4(0, 0, 0, 0);
+        const uint32_t ea = __ldg(base + DN_QS + (size_t) r * DNB + lane), eb = on2 ? __ldg(base + DN_QS + (size_t) r * DNB + lane + 32) : 0u;
         {
             const uint32_t w1[4] = {qa.x, qa.y, qa.z, qa.w}, w2[4] = {qb.x, qb.y, qb.z, qb.w};
 #pragma unroll
@@ -1239,9 +1255,11 @@ __global__ void __launch_bounds__(NW * 32) k_exp_down_T(PfExp E, const PfTile* _
 #pragma unroll
                 for (int q = 0; q < 2; ++q) {
                     const float* xa = xs + ((p0 + q) * DNB + lane) * XP;
-                    const float* xb = xs + ((p0 + q) * DNB + lane + 32) * XP;
                     alo[q] = *(const float4*) (xa + 4 * k), ahi[q] = *(const float4*) (xa + 16 + 4 * k);
-                    blo[q] = *(const float4*) (xb + 4 * k), bhi[q] = *(const float4*) (xb + 16 + 4 * k);
+                    if (on2) {
+                        const float* xb = xs + ((p0 + q) * DNB + lane + 32) * XP;
+                        blo[q] = *(const float4*) (xb + 4 * k), bhi[q] = *(const float4*) (xb + 16 + 4 * k);
+                    } else blo[q] = bhi[q] = make_float4(0.f, 0.f, 0.f, 0.f);
                 }
 #pragma unroll
                 for (int q = 0; q < 2; ++q) {
@@ -1698,7 +1716,7 @@ __global__ void __launch_bounds__(G2N, 3) k_moe_half(PfExp E, const PfTile* __re
 // grid (T), 256 threads
 __global__ void __launch_bounds__(256) k_attn_H(const float* __restrict__ ay, const __half* __restrict__ K, const __half* __restrict__ V,
                                                 const int* __restrict__ list, int p0, float scale, float* __restrict__ ao) {
-    static_assert(QHC == 8 && HD == 256, "k_attn_H: 8 heads of 256");
+    static_assert(QHC % 2 == 0 && HD == 256, "k_attn_H: even heads of 256");
     __shared__ __align__(16) uint32_t wsh[8][8][4];   // [warp][key][head pair]
     __shared__ __align__(16) float2 gm[8][4], gs[8][4];
     __shared__ __align__(16) __half2 osh[8][HD];
@@ -1707,13 +1725,17 @@ __global__ void __launch_bounds__(256) k_attn_H(const float* __restrict__ ay, co
     const bool sel = n > ITOP;
     const int* L = list + (size_t) tok * ITOP;
     const int pr = lane >> 3, u0 = lane & 7;   // the cell this lane ends up with: head pair, key
+    constexpr int HP = QHC / 2;
     __half2 q[8][4], acc[8][4];
     {
         const float* qr = ay + (size_t) tok * AROWS_C + lane * 8;
 #pragma unroll
         for (int p = 0; p < 4; ++p)
 #pragma unroll
-            for (int j = 0; j < 8; ++j) q[j][p] = __floats2half2_rn(qr[(size_t) (2 * p) * HD + j], qr[(size_t) (2 * p + 1) * HD + j]), acc[j][p] = as_h2(0u);
+            for (int j = 0; j < 8; ++j) {
+                q[j][p] = p < HP ? __floats2half2_rn(qr[(size_t) (2 * p) * HD + j], qr[(size_t) (2 * p + 1) * HD + j]) : as_h2(0u);
+                acc[j][p] = as_h2(0u);
+            }
     }
     float mx0 = -INFINITY, mx1 = -INFINITY, sm0 = 0.f, sm1 = 0.f;
     for (int i0 = w * 8; i0 < m; i0 += 64) {
@@ -1808,7 +1830,7 @@ __global__ void __launch_bounds__(256) k_attn_H(const float* __restrict__ ay, co
         for (int i = 0; i < 8; ++i) sg[p].x += gs[i][p].x * expf(gm[i][p].x - g[p].x), sg[p].y += gs[i][p].y * expf(gm[i][p].y - g[p].y);
     }
 #pragma unroll
-    for (int p = 0; p < 4; ++p) {
+    for (int p = 0; p < HP; ++p) {
         const __half2 f = __floats2half2_rn(expf(gm[w][p].x - g[p].x), expf(gm[w][p].y - g[p].y));
 #pragma unroll
         for (int j = 0; j < 8; ++j) osh[w][lane * 8 + j] = __hmul2(acc[j][p], f);

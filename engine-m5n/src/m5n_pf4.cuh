@@ -279,7 +279,7 @@ __global__ void __launch_bounds__(DS_W * 32) k_moe_dns(PfExp E, const PfTile* __
         }
     };
     auto load = [&](int i, int sg, int c) -> uint32_t {   // entries 32 c .. of segment sg of pick i's list
-        return sg < 8 && c < 8 ? __ldg(lists + (size_t) pick[i] * FEC + sg * 256 + c * 32 + lane) : ~0u;
+        return sg < FEC / 256 && c < 8 ? __ldg(lists + (size_t) pick[i] * FEC + sg * 256 + c * 32 + lane) : ~0u;
     };
 #pragma unroll
     for (int i = 0; i < DS_P; ++i)

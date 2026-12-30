@@ -1,4 +1,4 @@
-// m5n_kern.cuh (18 Dec 2026): the kernels of engine-m5n, our own engine for Mistral 5 Nano (NemoChonk-Nano-95B-A7B) on two
+// m5n_kern.cuh (18 Dec 2026): the kernels of engine-m5n, our own engine for Mistral 5 Nano (NemoChonk-Nano-95B-A7B) on three
 // Tesla P100 (sm_60). Phase 1: correctness first. Every sum in f32 in a fixed order (a warp a matrix row, lanes in order, then a
 // fixed shuffle tree), so a run gives the same bits whatever else runs. The model's math follows llama.cpp's
 // src/models/nemochonk.cpp (MIT), written here from its description.
@@ -14,29 +14,41 @@ namespace m5n {
 // ------------------------------------------------------------------ the model's shapes (checked against the GGUF at load)
 constexpr int N = 3072;                 // the embedding
 constexpr int HCS = 3;                  // HC streams
-constexpr int NC = 2;                   // cards
-constexpr int VOCAB = 262144, VH = VOCAB / NC;
+constexpr int NC = 3;                   // cards
+constexpr int VOCAB = 262144;
+constexpr int VH = 88064;               // padded rows of the output head on a card (multiple of 1024)
+constexpr int VOCAB_COUNT[NC] = {88064, 87040, 87040};
+constexpr int VOCAB_START[NC] = {0, 88064, 175104};
 // GDP (gated delta product): 24 heads, k/q 128, v 64, 3 Householder steps a token, conv 4
 constexpr int GH = 24, GHC = GH / NC, GK = 128, GV = 64, GR = 3, GCONV = 4;
-constexpr int GQ_C = GHC * GK;                 // a card's q channels (1536)
-constexpr int GKK_C = GR * GHC * GK;           // its k channels (4608)
-constexpr int GVV_C = GR * GHC * GV;           // its v channels (2304)
-constexpr int GCH_C = GQ_C + GKK_C + GVV_C;    // its conv channels (8448)
-constexpr int GZ_C = GHC * GV;                 // its gate (z) rows (768)
-constexpr int GROWS_C = GCH_C + GZ_C + GR * GHC + GHC;   // q|k|v|z|beta|alpha rows of one matrix (9264)
-// MQA (no RoPE): 16 q heads of 256, one K/V head; the indexer: 4 heads of 128, top 2048
-constexpr int QH = 16, QHC = QH / NC, HD = 256, IH = 4, ID = 128, ITOP = 2048;
-constexpr int AROWS_C = QHC * HD + HD + HD + ID;   // q (8 heads) | k | v | the indexer's k: 2688 rows
-// MoE: 512 experts, 10 a token, latent 768, expert FF 4096 (2048 a card), shared expert FF 4096 (2048 a card)
-constexpr int NE = 512, TK = 10, LAT = 768, FE = 4096, FEC = FE / NC, FS = 4096, FSC = FS / NC;
-constexpr int LATC = LAT / NC;                     // a card's columns of latent_up (384)
-constexpr int FD = 12288, FDC = FD / NC;           // the dense FFN
-// an expert half (one card's): up rows [2048][24 blocks], down rows [768][64 blocks]; MXFP4 blocks of 32 as 16 B of nibbles
+constexpr int GQ_C = GHC * GK;                 // a card's q channels (1024)
+constexpr int GKK_C = GR * GHC * GK;           // its k channels (3072)
+constexpr int GVV_C = GR * GHC * GV;           // its v channels (1536)
+constexpr int GCH_C = GQ_C + GKK_C + GVV_C;    // its conv channels (5632)
+constexpr int GZ_C = GHC * GV;                 // its gate (z) rows (512)
+constexpr int GROWS_C = GCH_C + GZ_C + GR * GHC + GHC;   // q|k|v|z|beta|alpha rows of one matrix (6176)
+// MQA (no RoPE): 16 q heads of 256, one K/V head; the indexer: 4 heads of 128, top 2048.
+// 16 does not divide by 3: 18 compile-time slots, valid heads 6 / 5 / 5 (the tail rows and columns are zero).
+constexpr int QH = 16, QHC = 6, HD = 256, IH = 4, ID = 128, ITOP = 2048;
+constexpr int QH_START[NC] = {0, 6, 11};
+constexpr int QH_COUNT[NC] = {6, 5, 5};
+constexpr int AROWS_C = QHC * HD + HD + HD + ID;   // q (6 slots) | k | v | the indexer's k: 2176 rows
+// MoE: 512 experts, 10 a token, latent 768, expert FF 4096, shared expert FF 4096.
+// 4096 is not a multiple of 3: 1536 columns a card (48 MXFP4 blocks, balanced for the 256/512-column tiles),
+// valid 1408 / 1344 / 1344 columns (44 / 42 / 42 blocks) with the tail weights zero.
+constexpr int NE = 512, TK = 10, LAT = 768, FE = 4096, FEC = 1536, FS = 4096, FSC = 1536;
+constexpr int FEC_COUNT[NC] = {1408, 1344, 1344};
+constexpr int FEC_START[NC] = {0, 1408, 2752};
+constexpr int FEB_COUNT[NC] = {44, 42, 42};
+constexpr int FEB_START[NC] = {0, 44, 86};
+constexpr int LATC = LAT / NC;                     // a card's columns of latent_up (256)
+constexpr int FD = 12288, FDC = FD / NC;           // the dense FFN (4096)
+// an expert half (one card's): up rows [1536][24 blocks], down rows [768][48 blocks]; MXFP4 blocks of 32 as 16 B of nibbles
 // (ggml's order: byte j = elements j (low) and j + 16 (high)) and one E8M0 byte
-constexpr int UPB = LAT / 32, DNB = FEC / 32;      // 24, 64 blocks a row
+constexpr int UPB = LAT / 32, DNB = FEC / 32;      // 24, 48 blocks a row
 constexpr size_t UP_QS = (size_t) FEC * UPB * 16, UP_SC = (size_t) FEC * UPB;
 constexpr size_t DN_QS = (size_t) LAT * DNB * 16, DN_SC = (size_t) LAT * DNB;
-constexpr size_t HALF_EXP = UP_QS + UP_SC + DN_QS + DN_SC;   // 1,671,168 B
+constexpr size_t HALF_EXP = UP_QS + UP_SC + DN_QS + DN_SC;   // 1,253,376 B
 
 constexpr float RELU_CLAMP = 16.f;
 
@@ -57,6 +69,12 @@ __device__ __forceinline__ float e8m0_half(uint8_t e) {
 __device__ __forceinline__ float warp_sum(float v) {
     for (int o = 16; o; o >>= 1) v += __shfl_xor_sync(0xffffffffu, v, o);
     return v;
+}
+__device__ __forceinline__ float sum_cards(const float (&p)[NC]) {
+    float s = p[0];
+#pragma unroll
+    for (int i = 1; i < NC; ++i) s += p[i];
+    return s;
 }
 
 // ------------------------------------------------------------------ matrix x vector
@@ -841,6 +859,8 @@ __global__ void __launch_bounds__(256) k_attn_vx(const __half* __restrict__ V, c
     __shared__ __align__(16) __half vt[VXT][32];
     __shared__ float et[QHC][VXT];
     const int t = threadIdx.x, lane = t & 31, h = t >> 5, d0 = blockIdx.x * 32;
+    const bool live = h < QHC;
+    const int hh = live ? h : 0;
     float acc = 0.f;
     for (int i0 = 0; i0 < ITOP; i0 += VXT) {
         uint4 u[VXT * 4 / 256];
@@ -857,12 +877,12 @@ __global__ void __launch_bounds__(256) k_attn_vx(const __half* __restrict__ V, c
         }
         __syncthreads();
         for (int r = 0; r < VXT; ++r) {
-            const float e = et[h][r];
+            const float e = et[hh][r];
             if (e != 0.f) acc = fmaf(e, __half2float(vt[r][lane]), acc);
         }
         __syncthreads();
     }
-    out[h * HD + d0 + lane] = acc / sums[h];
+    if (live) out[hh * HD + d0 + lane] = acc / sums[hh];
 }
 
 // ------------------------------------------------------------------ the router: sigmoid, the pick by sigmoid + bias, the weights
@@ -984,8 +1004,9 @@ __global__ void k_exp_down(ExpSet P, const float* __restrict__ h, const float* _
     const uint8_t* base = pick(P, k) + UP_QS + UP_SC;
     const uint4* qs = (const uint4*) base + (size_t) r * DNB;
     const uint8_t* sc = base + DN_QS + (size_t) r * DNB;
-    float s = mx_dot32(qs[lane], sc[lane], xs + 32 * lane, lut);
-    s += mx_dot32(qs[lane + 32], sc[lane + 32], xs + 32 * (lane + 32), lut);
+    float s = 0.f;
+    if (lane < DNB) s = mx_dot32(qs[lane], sc[lane], xs + 32 * lane, lut);
+    if (lane + 32 < DNB) s += mx_dot32(qs[lane + 32], sc[lane + 32], xs + 32 * (lane + 32), lut);
     s = warp_sum(s);
     if (lane == 0) y[(size_t) k * LAT + r] = s * wsel[k];
 }
@@ -1011,24 +1032,29 @@ __global__ void k_put(const float* __restrict__ part, int n, float* slot, volati
     __syncthreads();
     if (threadIdx.x == 0) *flag = k + 1;
 }
-__global__ void k_get(const float* __restrict__ part, int n, const float* other, volatile unsigned* oflag, unsigned* cnt,
-                      float* __restrict__ full, int c) {
+struct LegacyX { const float* slot[NC]; volatile unsigned* flag[NC]; };
+__global__ void k_get(const float* __restrict__ part, int n, LegacyX A, unsigned* cnt, float* __restrict__ full, int c) {
     const unsigned k = cnt[0];
     if (threadIdx.x == 0) {
-        const long long t0 = clock64();
-        while ((int) (*oflag - (k + 1)) < 0) {
-            if (clock64() - t0 > 30000000000LL) {
-                printf("m5n: exchange %u waits too long\n", k);
-                __trap();
+        for (int d = 0; d < NC; ++d) {
+            if (d == c) continue;
+            const long long t0 = clock64();
+            while ((int) (*A.flag[d] - (k + 1)) < 0) {
+                if (clock64() - t0 > 30000000000LL) {
+                    printf("m5n: exchange %u waits too long\n", k);
+                    __trap();
+                }
             }
         }
         __threadfence_system();
     }
     __syncthreads();
-    const volatile float* o = other + (size_t) (k % XR) * XN;
     for (int i = threadIdx.x; i < n; i += blockDim.x) {
-        const float mine = part[i], theirs = o[i];
-        full[i] = c == 0 ? mine + theirs : theirs + mine;
+        float p[NC];
+        p[c] = part[i];
+        for (int d = 0; d < NC; ++d)
+            if (d != c) p[d] = A.slot[d][(size_t) (k % XR) * XN + i];
+        full[i] = sum_cards(p);
     }
     __syncthreads();
     if (threadIdx.x == 0) cnt[0] = k + 1;
@@ -1422,8 +1448,12 @@ __global__ void __launch_bounds__(256) k_exp_down2(ExpSet P, const float* __rest
     if (P.dslot && P.dmiss[k] != P.pass) return;
     const uint8_t* base = (P.dslot ? P.pool + (size_t) P.dslot[k] * HALF_EXP : pick(P, k)) + UP_QS + UP_SC;
     float xa[32], xb[32];
+    const bool on2 = lane + 32 < DNB;
     load_x32<DEC>(xa, h + (size_t) k * FEC + 32 * lane);
-    load_x32<DEC>(xb, h + (size_t) k * FEC + 32 * (lane + 32));
+    if (on2) load_x32<DEC>(xb, h + (size_t) k * FEC + 32 * (lane + 32));
+    else
+#pragma unroll
+        for (int i = 0; i < 32; ++i) xb[i] = 0.f;
     const float wk = wsel[k];
     const uint4* qs = (const uint4*) base + (size_t) r0 * DNB + lane;
     const uint8_t* sc = base + DN_QS + (size_t) r0 * DNB + lane;
@@ -1434,9 +1464,9 @@ __global__ void __launch_bounds__(256) k_exp_down2(ExpSet P, const float* __rest
 #pragma unroll
         for (int j = 0; j < 2; ++j) {
             q[2 * j] = __ldg(qs + (size_t) (g + j) * DNB);
-            q[2 * j + 1] = __ldg(qs + (size_t) (g + j) * DNB + 32);
+            q[2 * j + 1] = on2 ? __ldg(qs + (size_t) (g + j) * DNB + 32) : make_uint4(0, 0, 0, 0);
             e[2 * j] = __ldg(sc + (size_t) (g + j) * DNB);
-            e[2 * j + 1] = __ldg(sc + (size_t) (g + j) * DNB + 32);
+            e[2 * j + 1] = on2 ? __ldg(sc + (size_t) (g + j) * DNB + 32) : 0u;
         }
 #pragma unroll
         for (int j = 0; j < 2; ++j) {
@@ -1458,32 +1488,34 @@ constexpr int DNW = LAT / 8;   // a column's 32-bit words
 // M picks of one expert (hk: their hidden units), the rows [128 g, 128 g + 128); res: row 128 g + tid of each pick (tid < 128)
 template <int M>
 __device__ __forceinline__ void dnc_core(const uint8_t* base, const float* const (&hk)[M], int g, float (*__restrict__ ps)[16][128], float (&res)[M]) {
+    static_assert(DNB % 16 == 0, "dnc_core: 16-block groups");
+    constexpr int NI = DNB / 16;
     const int tid = threadIdx.x, lane = tid & 31, u = tid >> 4, p = tid & 15, hs = lane & 16;
     const uint8_t* cs = base + DN_QS + (size_t) g * 128 + p * 8;
     const uint32_t* cq = (const uint32_t*) (base + (size_t) g * 64) + p;
-    float x0[M][4], x1[M][4];
-    uint2 e[4];
+    float x0[M][NI], x1[M][NI];
+    uint2 e[NI];
 #pragma unroll
-    for (int i = 0; i < 4; ++i) {
-        const int b = u + 16 * (i >> 1) + 32 * (i & 1);
+    for (int i = 0; i < NI; ++i) {
+        const int b = u + 16 * i;
 #pragma unroll
         for (int m = 0; m < M; ++m) {
-            const float* hb = hk[m] + 32 * b + 16 * (p & 1) + (p >> 1);   // the chain's units p and p + 16
+            const float* hb = hk[m] + 32 * b + 16 * (p & 1) + (p >> 1);
             x0[m][i] = __ldg(hb) * 0x1p100f, x1[m][i] = __ldg(hb + 8) * 0x1p100f;
         }
         e[i] = __ldg((const uint2*) (cs + (size_t) b * LAT));
     }
-    float t[M][2][8];
+    float t[M][8] = {};
 #pragma unroll
-    for (int i = 0; i < 4; ++i) {
-        const int b = u + 16 * (i >> 1) + 32 * (i & 1);
+    for (int i = 0; i < NI; ++i) {
+        const int b = u + 16 * i;
         bool o0 = false, o1 = false;
 #pragma unroll
         for (int m = 0; m < M; ++m) o0 |= x0[m][i] != 0.f, o1 |= x1[m][i] != 0.f;
         const uint32_t b0 = __ballot_sync(0xffffffffu, o0), b1 = __ballot_sync(0xffffffffu, o1);
         const uint32_t mlo = (b0 & 0xffffu) | (b1 << 16), mhi = (b0 >> 16) | (b1 & 0xffff0000u);
         uint32_t left = hs ? mhi : mlo;
-        const int c0 = __popc(mlo), c1 = __popc(mhi), nm = c0 > c1 ? c0 : c1;   // rounds: the fuller half's units
+        const int c0 = __popc(mlo), c1 = __popc(mhi), nm = c0 > c1 ? c0 : c1;
         float s[M][8] = {};
         for (int n = 0; n < nm; ++n) {
             const int f = __ffs(left), c = f ? f - 1 : 0;
@@ -1505,14 +1537,13 @@ __device__ __forceinline__ void dnc_core(const uint8_t* base, const float* const
         for (int r = 0; r < 8; ++r) {
             const float sc = __uint_as_float(((((r < 4 ? e[i].x : e[i].y) >> (8 * (r & 3))) & 0xff) + 26u) << 23);
 #pragma unroll
-            for (int m = 0; m < M; ++m)
-                if (i & 1) t[m][i >> 1][r] += s[m][r] * sc; else t[m][i >> 1][r] = s[m][r] * sc;
+            for (int m = 0; m < M; ++m) t[m][r] += s[m][r] * sc;
         }
     }
 #pragma unroll
     for (int m = 0; m < M; ++m)
 #pragma unroll
-        for (int r = 0; r < 8; ++r) ps[m][u][p * 8 + r] = t[m][0][r] + t[m][1][r];
+        for (int r = 0; r < 8; ++r) ps[m][u][p * 8 + r] = t[m][r];
     __syncthreads();
     if (tid >= 128) return;
 #pragma unroll
@@ -1632,16 +1663,20 @@ __global__ void __launch_bounds__(256) k_cache_copy(DCache D, const uint8_t* __r
 }
 
 // ------------------------------------------------------------------ the exchange in 8-byte words (q4e's k_w_xchg8): (count + 1) << 32 |
-// the float's bits, so a word carries its own "ready" and there is no flag, no fence, no second launch. send: the other card's inbox
-// (in its memory with P2P, else in mapped host memory); recv: this card's. Card 0's + card 1's on both cards (the same bits).
+// the float's bits, so a word carries its own "ready" and there is no flag, no fence, no second launch. Every card has an inbox
+// with a region per source; send[d]: this card's region in card d's inbox; recv[s]: card s's region here. All three parts are
+// added in card order (the same bits everywhere).
 constexpr int XR8 = 4;
 constexpr int TWMAX = 4;              // the most tokens a window (verify windows, phase 4)
 constexpr int XS = TWMAX * N;          // an 8-byte exchange slot: a window's rows
+// Every card has one inbox with a region per source card. send[d] is this card's region in card d's inbox;
+// recv[s] is card s's region in this card's inbox (P2P device memory, or mapped host memory).
 struct Xch {
-    unsigned long long* send;
-    const unsigned long long* recv;
+    unsigned long long* send[NC];
+    const unsigned long long* recv[NC];
     unsigned* cnt;
-    unsigned *send4 = nullptr, *recv4 = nullptr;   // 27 Dec night: slots of 4-byte words for k_join2 (P2P only; empty: X4_NONE)
+    unsigned* send4[NC];              // 27 Dec: 4-byte slots for k_join2 (P2P only; null: X4_NONE path)
+    unsigned* recv4[NC];
 };
 __device__ __forceinline__ float x_wait(const volatile unsigned long long* o, int i, unsigned k) {
     unsigned long long w = o[i];
@@ -1679,29 +1714,34 @@ __device__ __forceinline__ void hc_read3(const HcRd& r, const float (&sv)[3][HCS
     }
 }
 // the exchange of a mixer's or an FFN's partials, the HC write and the next HC reads (r2.y may be nullptr) in one block of 1024
-// (k_put + k_get + k_hc_write + k_hc_read [+ k_hc_read]: the same bits)
 __global__ void __launch_bounds__(1024) k_join(const float* __restrict__ part, Xch X, int c, float* __restrict__ st, const float* __restrict__ mix,
                                                const float* __restrict__ hw, HcRd r1, HcRd r2, float eps) {
     __shared__ float red[32];
     const unsigned k = X.cnt[0];
     const int t = threadIdx.x;
-    unsigned long long* s = X.send + (size_t) (k % XR8) * XS;
+    const size_t at = (size_t) (k % XR8) * XS;
     float mine[3];
 #pragma unroll
     for (int j = 0; j < 3; ++j) {
         const int i = t + 1024 * j;
         mine[j] = part[i];
-        s[i] = ((unsigned long long) (k + 1) << 32) | __float_as_uint(mine[j]);
+        const unsigned long long w = ((unsigned long long) (k + 1) << 32) | __float_as_uint(mine[j]);
+#pragma unroll
+        for (int d = 0; d < NC; ++d)
+            if (d != c) X.send[d][at + i] = w;
     }
-    const volatile unsigned long long* o = X.recv + (size_t) (k % XR8) * XS;
     float sv[3][HCS];
     const float m00 = mix[0], m01 = mix[1], m02 = mix[2], m10 = mix[3], m11 = mix[4], m12 = mix[5], m20 = mix[6], m21 = mix[7], m22 = mix[8];
     const float h0 = hw[0], h1 = hw[1], h2 = hw[2];
 #pragma unroll
     for (int j = 0; j < 3; ++j) {
         const int i = t + 1024 * j;
-        const float theirs = x_wait(o, i, k);
-        const float full = c == 0 ? mine[j] + theirs : theirs + mine[j];
+        float p[NC];
+        p[c] = mine[j];
+#pragma unroll
+        for (int d = 0; d < NC; ++d)
+            if (d != c) p[d] = x_wait(X.recv[d] + at, i, k);
+        const float full = sum_cards(p);
         const float a = st[i], b = st[N + i], cc = st[2 * N + i];
         sv[j][0] = fmaf(h0, full, fmaf(m02, cc, fmaf(m01, b, m00 * a)));
         sv[j][1] = fmaf(h1, full, fmaf(m12, cc, fmaf(m11, b, m10 * a)));
@@ -1713,51 +1753,60 @@ __global__ void __launch_bounds__(1024) k_join(const float* __restrict__ part, X
     __syncthreads();
     if (t == 0) X.cnt[0] = k + 1;
 }
-// k_join and k_join_w (T tokens, a block each) once more, the same bits (27 Dec night, bench/mb_join.cu): one SM does a token's whole join, and
-// there each load waited for the one before it (the count, the partials, then a word of the other card and three stream values, three
-// times). Now they go out together, the streams' loads behind the send, and the HC constants come as arguments (18 loads a thread less).
-// W4: 4-byte words, half the bytes over the bus: a slot holds X4_NONE until the other card's float arrives, and the reader puts it back.
-// (No arithmetic gives that NaN. A slot is written again four exchanges later: the other card gets there only after a word this card
-// sent once this kernel had ended.) The last block to have read the count moves it on: no k_cnt_inc
+// W4: 4-byte words, half the bytes over the bus: a slot holds X4_NONE until the peer's float arrives, and the reader puts it back.
 constexpr unsigned X4_NONE = 0x7fc5a5a5u;
 struct JoinC {
     float m[9], h[3], w1[3], w2[3];   // mix, write, the two reads
 };
 template <int W4>
-__device__ __forceinline__ void x_send(const Xch& X, unsigned k, int i, float v) {
-    if (W4) X.send4[(size_t) (k % XR8) * XS + i] = __float_as_uint(v);
-    else X.send[(size_t) (k % XR8) * XS + i] = ((unsigned long long) (k + 1) << 32) | __float_as_uint(v);
+__device__ __forceinline__ void x_send(const Xch& X, int c, unsigned k, int i, float v) {
+    const size_t at = (size_t) (k % XR8) * XS + i;
+#pragma unroll
+    for (int d = 0; d < NC; ++d)
+        if (d != c) {
+            if (W4) X.send4[d][at] = __float_as_uint(v);
+            else X.send[d][at] = ((unsigned long long) (k + 1) << 32) | __float_as_uint(v);
+        }
 }
 template <int W4, int M>
-__device__ __forceinline__ void x_get(const Xch& X, unsigned k, const int (&i)[M], float (&v)[M]) {
-    const volatile unsigned long long* o = X.recv + (size_t) (k % XR8) * XS;
-    volatile unsigned* o4 = X.recv4 + (size_t) (k % XR8) * XS;
-    long long t0 = 0;
-    for (;;) {
-        bool in = true;
-        if (W4) {
-            unsigned w[M];
+__device__ __forceinline__ void x_get(const Xch& X, int c, unsigned k, const int (&i)[M], float (&v)[NC][M]) {
 #pragma unroll
-            for (int j = 0; j < M; ++j) w[j] = o4[i[j]];
+    for (int d = 0; d < NC; ++d) {
+        if (d == c) {
 #pragma unroll
-            for (int j = 0; j < M; ++j) in = in && w[j] != X4_NONE, v[j] = __uint_as_float(w[j]);
-        } else {
-            unsigned long long w[M];
-#pragma unroll
-            for (int j = 0; j < M; ++j) w[j] = o[i[j]];
-#pragma unroll
-            for (int j = 0; j < M; ++j) in = in && (unsigned) (w[j] >> 32) == k + 1, v[j] = __uint_as_float((unsigned) w[j]);
+            for (int j = 0; j < M; ++j) v[d][j] = 0.f;
+            continue;
         }
-        if (in) break;
-        if (!t0) t0 = clock64();
-        else if (clock64() - t0 > 30000000000LL) {
-            printf("m5n: exchange %u waits too long\n", k);
-            __trap();
+        const size_t at = (size_t) (k % XR8) * XS;
+        const volatile unsigned long long* o = X.recv[d] + at;
+        volatile unsigned* o4 = W4 ? X.recv4[d] + at : nullptr;
+        long long t0 = 0;
+        for (;;) {
+            bool in = true;
+            if (W4) {
+                unsigned w[M];
+#pragma unroll
+                for (int j = 0; j < M; ++j) w[j] = o4[i[j]];
+#pragma unroll
+                for (int j = 0; j < M; ++j) in = in && w[j] != X4_NONE, v[d][j] = __uint_as_float(w[j]);
+            } else {
+                unsigned long long w[M];
+#pragma unroll
+                for (int j = 0; j < M; ++j) w[j] = o[i[j]];
+#pragma unroll
+                for (int j = 0; j < M; ++j) in = in && (unsigned) (w[j] >> 32) == k + 1, v[d][j] = __uint_as_float((unsigned) w[j]);
+            }
+            if (in) break;
+            if (!t0) t0 = clock64();
+            else if (clock64() - t0 > 30000000000LL) {
+                printf("m5n: exchange %u waits too long\n", k);
+                __trap();
+            }
         }
+        if (W4)
+#pragma unroll
+            for (int j = 0; j < M; ++j) o4[i[j]] = X4_NONE;
     }
-    if (W4)
-#pragma unroll
-        for (int j = 0; j < M; ++j) o4[i[j]] = X4_NONE;
 }
 __device__ __forceinline__ void x_next(const Xch& X, unsigned k) {   // one thread a block, behind a barrier: every thread of the block has its k
     if (gridDim.x == 1) X.cnt[0] = k + 1;
@@ -1769,22 +1818,25 @@ __global__ void __launch_bounds__(1024) k_join2(const float* __restrict__ part, 
     __shared__ float red[32];
     const int t = threadIdx.x, r = blockIdx.x * N, i[3] = {r + t, r + t + 1024, r + t + 2048};
     float* st = st0 + (size_t) blockIdx.x * (HCS - 1) * N;   // (stream s of token b at st0[(3 b + s) N])
-    float mine[3], a[3], b[3], cc[3], n1[3], n2[3], theirs[3];
+    float mine[3], a[3], b[3], cc[3], n1[3], n2[3], theirs[NC][3];
     const unsigned k = X.cnt[0];
 #pragma unroll
     for (int j = 0; j < 3; ++j) mine[j] = part[i[j]];
 #pragma unroll
-    for (int j = 0; j < 3; ++j) x_send<W4>(X, k, i[j], mine[j]);
+    for (int j = 0; j < 3; ++j) x_send<W4>(X, c, k, i[j], mine[j]);
 #pragma unroll
     for (int j = 0; j < 3; ++j) a[j] = st[i[j]], b[j] = st[N + i[j]], cc[j] = st[2 * N + i[j]], n1[j] = nw1[t + 1024 * j];
     if (y2)
 #pragma unroll
         for (int j = 0; j < 3; ++j) n2[j] = nw2[t + 1024 * j];
-    x_get<W4>(X, k, i, theirs);
+    x_get<W4>(X, c, k, i, theirs);
     float sv[3][HCS];
 #pragma unroll
     for (int j = 0; j < 3; ++j) {
-        const float full = c == 0 ? mine[j] + theirs[j] : theirs[j] + mine[j];
+        float p[NC]; p[c] = mine[j];
+#pragma unroll
+        for (int d = 0; d < NC; ++d) if (d != c) p[d] = theirs[d][j];
+        const float full = sum_cards(p);
         sv[j][0] = fmaf(q.h[0], full, fmaf(q.m[2], cc[j], fmaf(q.m[1], b[j], q.m[0] * a[j])));
         sv[j][1] = fmaf(q.h[1], full, fmaf(q.m[5], cc[j], fmaf(q.m[4], b[j], q.m[3] * a[j])));
         sv[j][2] = fmaf(q.h[2], full, fmaf(q.m[8], cc[j], fmaf(q.m[7], b[j], q.m[6] * a[j])));
@@ -1824,18 +1876,24 @@ __global__ void __launch_bounds__(768) k_join_lat(const float* __restrict__ y, X
     __shared__ float red[32];
     const unsigned k = X.cnt[0];
     const int t = threadIdx.x;
+    const size_t at = (size_t) (k % XR8) * XS;
     float mine = y[t];
 #pragma unroll
     for (int p = 1; p < TK; ++p) mine += y[(size_t) p * LAT + t];
-    X.send[(size_t) (k % XR8) * XS + t] = ((unsigned long long) (k + 1) << 32) | __float_as_uint(mine);
-    const float theirs = x_wait(X.recv + (size_t) (k % XR8) * XS, t, k);
-    const float full = c == 0 ? mine + theirs : theirs + mine;
+    const unsigned long long w = ((unsigned long long) (k + 1) << 32) | __float_as_uint(mine);
+#pragma unroll
+    for (int d = 0; d < NC; ++d)
+        if (d != c) X.send[d][at + t] = w;
+    float p[NC]; p[c] = mine;
+#pragma unroll
+    for (int d = 0; d < NC; ++d)
+        if (d != c) p[d] = x_wait(X.recv[d] + at, t, k);
+    const float full = sum_cards(p);
     const float sc = rsqrtf(block_sum(fmaf(full, full, 0.f), red) / LAT + eps);
     latn[t] = full * sc * rn[t];
     __syncthreads();
     if (t == 0) X.cnt[0] = k + 1;
 }
-// k_join_lat and k_join_lat_w the same way
 template <int W4>
 __global__ void __launch_bounds__(768) k_join_lat2(const float* __restrict__ y, Xch X, int c, const float* __restrict__ rn, float* __restrict__ latn,
                                                    float eps) {
@@ -1843,16 +1901,19 @@ __global__ void __launch_bounds__(768) k_join_lat2(const float* __restrict__ y, 
     const int t = threadIdx.x, i[1] = {(int) blockIdx.x * N + t};
     const unsigned k = X.cnt[0];
     const float* yt = y + (size_t) blockIdx.x * TK * LAT;
-    float v[TK], theirs[1];
+    float v[TK], theirs[NC][1];
 #pragma unroll
     for (int p = 0; p < TK; ++p) v[p] = yt[(size_t) p * LAT + t];
     const float n = rn[t];
     float mine = v[0];
 #pragma unroll
     for (int p = 1; p < TK; ++p) mine += v[p];
-    x_send<W4>(X, k, i[0], mine);
-    x_get<W4>(X, k, i, theirs);
-    const float full = c == 0 ? mine + theirs[0] : theirs[0] + mine;
+    x_send<W4>(X, c, k, i[0], mine);
+    x_get<W4>(X, c, k, i, theirs);
+    float p[NC]; p[c] = mine;
+#pragma unroll
+    for (int d = 0; d < NC; ++d) if (d != c) p[d] = theirs[d][0];
+    const float full = sum_cards(p);
     const float sc = rsqrtf(block_sum(fmaf(full, full, 0.f), red) / LAT + eps);
     if (t == 0) x_next(X, k);
     latn[(size_t) blockIdx.x * LAT + t] = full * sc * n;
