@@ -27,6 +27,21 @@ A **3-card Tesla P100 16 GB** engine workspace, forked from [Megla123/Scream-P10
 - Status key: ✅ 3-card engine working · 🚧 not yet ported (upstream engine stays two-card) · `TBD (3-card)` will be filled when each port is tested.
 - Future rows should include the model, split design, measured writing/reading speed, context limit, RAM/SSD requirements, and status.
 
+### Local model storage
+
+All model weights live inside this repository folder under gitignored paths:
+
+| Model | Local path |
+|---|---|
+| Mistral 5 Nano | `models/mistral-5-nano/` (also reachable as `mistral-5-nano/models/` via symlink) |
+| DeepSeek V4.1 Flash | `models/deepseek-v4.1-flash/` |
+| Hy4.1 flash | `models/hy4.1-flash/` |
+| Muse Glimmer 1.5 | `models/muse-glimmer-1.5/` |
+| Qwen4-35B-A3B | `models/qwen4-35b/` |
+| Qwen3.8-Flash-Next | `models/qwen-flash-next/` |
+
+The old per-model repository copies on the Desktop were removed after moving their model data here. `third_party/llama.cpp` is also kept locally (gitignored) for helper builds.
+
 ## Current 3-card engine: Mistral 5 Nano
 
 All layers run over all three P100s: GDP heads 8/8/8; MQA query heads 6/5/5 in 6 padded slots (K/V and indexer on every card); dense FFN 4,096 columns/card; shared/routed experts 1,408/1,344/1,344 valid of 1,536 padded columns; `latent_up` 256 columns/card; output vocabulary 88,064/87,040/87,040 rows padded to 88,064. Partial sums exchange through per-source P2P inboxes and reduce in card order. MTP head, vision encoder, parking and snapshots are all 3-card too. Full technical details and switches are in [`engine-m5n/README.md`](engine-m5n/README.md).
