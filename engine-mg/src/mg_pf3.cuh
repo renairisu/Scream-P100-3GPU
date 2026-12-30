@@ -168,8 +168,8 @@ __global__ void __launch_bounds__(NT) k_gemm3(const uint8_t* __restrict__ W, con
 
 // --nll: rows of (softcapped) logits, one card's half -> 4 floats a row: sum of exp(l - 20), the largest, its token, the logit of token
 // tgt[row] when this half has it (else -inf). Blocks of 256, a block a row
-__global__ void __launch_bounds__(256) k_nll(const float* __restrict__ l0, int n, int base, const int* __restrict__ tgt, float* __restrict__ out) {
-    const float* l = l0 + (size_t) blockIdx.x * n;
+__global__ void __launch_bounds__(256) k_nll(const float* __restrict__ l0, int ld, int n, int base, const int* __restrict__ tgt, float* __restrict__ out) {
+    const float* l = l0 + (size_t) blockIdx.x * ld;
     __shared__ double S[256];
     __shared__ float X[256];
     __shared__ int I[256];

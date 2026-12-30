@@ -38,8 +38,10 @@ struct Conv {
     std::vector<char*> kv[NC];
     long used = 0;
     size_t blocks() const {
-        size_t n = kv[0].size() + kv[1].size();
-        for (auto& s : snaps) n += s.h[0].size() + s.h[1].size();
+        size_t n = 0;
+        for (int c = 0; c < NC; ++c) n += kv[c].size();
+        for (auto& s : snaps)
+            for (int c = 0; c < NC; ++c) n += s.h[c].size();
         return n;
     }
 };
@@ -159,7 +161,8 @@ struct Parker {
     // the conversation on the cards into RAM (its first nprompt tokens: what a later prompt can share), its snapshots with it
     bool park(const std::vector<int>& toks, int nprompt, std::vector<Snap>& snaps) {
         size_t need = (size_t) nprompt * 13 * HD * 4 * NC;
-        for (auto& s : snaps) need += (s.h[0].size() + s.h[1].size()) * HostPool::BLK;
+        for (auto& s : snaps)
+            for (int c = 0; c < NC; ++c) need += s.h[c].size() * HostPool::BLK;
         if (budget == 0 || need > budget || snaps.empty()) return false;
         Conv v;
         v.toks.assign(toks.begin(), toks.begin() + nprompt);

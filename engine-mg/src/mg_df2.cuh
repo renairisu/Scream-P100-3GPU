@@ -116,8 +116,8 @@ __global__ void __launch_bounds__(HD) k_d2_heads(float* __restrict__ qkv, int st
         Vc[r] = __float2half(pt((nq + D2KV + g) * HD + t));
     }
 }
-// the exchange of R rows of partials (words of value and count, as k_join), then: conv (the output side of a sublayer): x += conv(s);
-// else x = s. xn = rms(x) * wn. Grid R blocks of 1024
+// the exchange of R rows of partials (words of value and count, as k_join), all cards added in card order; then: conv (the output
+// side of a sublayer): x += conv(s); else x = s. xn = rms(x) * wn. Grid R blocks of 1024
 __global__ void __launch_bounds__(1024) k_d2_join(const float* __restrict__ part, Xch X, unsigned k, int c, const float* __restrict__ d,
                                                   const float* __restrict__ b, float* __restrict__ x, const float* __restrict__ wn,
                                                   float* __restrict__ xn, int nseg = 1, size_t sst = 0) {
@@ -130,9 +130,15 @@ __global__ void __launch_bounds__(1024) k_d2_join(const float* __restrict__ part
     };
     const size_t base = (size_t) (k % XSLOTS) * X.slot + (size_t) t * N, row = (size_t) t * N;
     constexpr int PT = (N + 1023) / 1024;
+    float mine[PT];
     for (int j = 0; j < PT; ++j) {
         const int i = threadIdx.x + 1024 * j;
-        if (i < N) X.send[base + i] = ((unsigned long long) (k + 1) << 32) | __float_as_uint(pt(row + i));
+        mine[j] = 0.f;
+        if (i < N) {
+            mine[j] = pt(row + i);
+            for (int dd = 0; dd < NC; ++dd)
+                if (dd != c) X.send[dd][base + i] = ((unsigned long long) (k + 1) << 32) | __float_as_uint(mine[j]);
+        }
     }
     float s[PT], ss = 0.f;
     const float* dt = d ? d + (size_t) t * D2DYN + 2 * D2NG : nullptr;
@@ -141,13 +147,26 @@ __global__ void __launch_bounds__(1024) k_d2_join(const float* __restrict__ part
         const int i = threadIdx.x + 1024 * j;
         s[j] = 0.f;
         if (i < N) {
-            const float o = x_wait(X.recv, base + i, k), m = pt(row + i);
-            float v = c == 0 ? m + o : o + m;
+            float p[NC];
+            p[c] = mine[j];
+#pragma unroll
+            for (int dd = 0; dd < NC; ++dd)
+                if (dd != c) p[dd] = x_wait(X.recv[dd], base + i, k);
+            float v = p[0];
+#pragma unroll
+            for (int dd = 1; dd < NC; ++dd) v += p[dd];
             if (d) {
                 v *= b[i] + dt[i / D2G];
                 if (t > 0) {
-                    const float o1 = x_wait(X.recv, base - N + i, k), m1 = pt(row - N + i);
-                    v += (b[N + i] + dt[D2NG + i / D2G]) * (c == 0 ? m1 + o1 : o1 + m1);
+                    float p1[NC];
+                    p1[c] = pt(row - N + i);
+#pragma unroll
+                    for (int dd = 0; dd < NC; ++dd)
+                        if (dd != c) p1[dd] = x_wait(X.recv[dd], base - N + i, k);
+                    float v1 = p1[0];
+#pragma unroll
+                    for (int dd = 1; dd < NC; ++dd) v1 += p1[dd];
+                    v += (b[N + i] + dt[D2NG + i / D2G]) * v1;
                 }
                 v += x[row + i];
             }
@@ -164,7 +183,7 @@ __global__ void __launch_bounds__(1024) k_d2_join(const float* __restrict__ part
     }
 }
 // the drafter's sublayer end, rows of a block: each card convolves its own partial (the convolution is linear), then the exchange as
-// k_joinp; x += the sum; xn = rms(x) wn (f32, for the next projection). d = null: x = the sum (fc's halves). Grid R blocks of 1024
+// k_joinp; x += the sum (card order); xn = rms(x) wn (f32, for the next projection). d = null: x = the sum (fc's thirds). Grid R blocks of 1024
 template <int W, int NSEG>
 __global__ void __launch_bounds__(1024) k_d2_joinp(const float* __restrict__ part, size_t ss, XchF X, Xch XW, unsigned k, int c,
                                                    const float* __restrict__ d, const float* __restrict__ b, float* __restrict__ x,
@@ -196,22 +215,36 @@ __global__ void __launch_bounds__(1024) k_d2_joinp(const float* __restrict__ par
                 if (t > 0) v[j][w] += (b[N + i + w] + dt[D2NG + i / D2G]) * pt(row - N + i + w);
             }
         }
-        if (i < N) x_send<W>(X.send, XW.send, slot + i, v[j], k);
+        if (i < N)
+#pragma unroll
+            for (int dd = 0; dd < NC; ++dd)
+                if (dd != c) x_send<W>(X.send[dd], XW.send[dd], slot + i, v[j], k);
     }
 #pragma unroll
     for (int j = 0; j < J; ++j) {
         const int i = W * (u + 1024 * j);
         if (i >= N) continue;
-        float o[W];
-        x_recv<W>(X.recv, XW.recv, slot + i, o, k);
+        float pv[NC][W];
 #pragma unroll
-        for (int w = 0; w < W; ++w) {
-            v[j][w] = c == 0 ? v[j][w] + o[w] : o[w] + v[j][w];
-            if (d) v[j][w] += x[row + i + w];
-            sq = fmaf(v[j][w], v[j][w], sq);
+        for (int w = 0; w < W; ++w) pv[c][w] = v[j][w];
+#pragma unroll
+        for (int dd = 0; dd < NC; ++dd) {
+            if (dd == c) continue;
+            float o[W];
+            x_recv<W>(X.recv[dd], XW.recv[dd], slot + i, o, k);
+#pragma unroll
+            for (int w = 0; w < W; ++w) pv[dd][w] = o[w];
         }
 #pragma unroll
-        for (int w = 0; w < W; ++w) x[row + i + w] = v[j][w];
+        for (int w = 0; w < W; ++w) {
+            float sm = pv[0][w];
+#pragma unroll
+            for (int dd = 1; dd < NC; ++dd) sm += pv[dd][w];
+            if (d) sm += x[row + i + w];
+            v[j][w] = sm;
+            x[row + i + w] = sm;
+            sq = fmaf(sm, sm, sq);
+        }
     }
     const float sc = rsqrtf(block_sum(sq, red) / N + EPS);
 #pragma unroll
@@ -262,14 +295,14 @@ __global__ void k_d2_mask(const float* __restrict__ m, int R, float* __restrict_
     const int i = blockIdx.x * blockDim.x + threadIdx.x;
     if (i < (R - 1) * N) x[N + i] = m[i % N];
 }
-// fc's own rows of the card into full rows (the other half zero): the exchange's sum then puts the halves together
-__global__ void k_d2_half(const float* __restrict__ h, int T, int c, float* __restrict__ part, int nseg = 1, size_t ss = 0) {
+// fc's own rows of the card (r0 .. r0 + nr) into full rows (the rest zero): the exchange's sum then puts the thirds together
+__global__ void k_d2_half(const float* __restrict__ h, int T, int r0, int nr, int ldy, float* __restrict__ part, int nseg = 1, size_t ss = 0) {
     const size_t i = (size_t) blockIdx.x * blockDim.x + threadIdx.x;
     if (i >= (size_t) T * N) return;
-    const int t = (int) (i / N), e = (int) (i % N), r = e - c * (N / 2);
+    const int t = (int) (i / N), e = (int) (i % N), r = e - r0;
     float a = 0.f;
-    if (r >= 0 && r < N / 2)
-        for (int s = 0; s < nseg; ++s) a += h[(size_t) s * ss + (size_t) t * (N / 2) + r];
+    if (r >= 0 && r < nr)
+        for (int s = 0; s < nseg; ++s) a += h[(size_t) s * ss + (size_t) t * ldy + r];
     part[i] = a;
 }
 // the features of tap k: x [T][N] -> f [T][5][N] (f32 for a window, f16 for a read chunk)

@@ -2,7 +2,7 @@
 
 A **3-card Tesla P100 16 GB** engine workspace, forked from [Megla123/Scream-P100](https://github.com/Megla123/Scream-P100).
 
-**Currently only Mistral 5 Nano (`m5n` / `engine-m5n/`) has a working 3-card engine.** The other engines from upstream are included unchanged as two-card/other-card builds; the compatibility table below is where we track and fill in the 3-card ports as they land.
+**Working 3-card engines: Mistral 5 Nano (`m5n` / `engine-m5n/`) and Muse Glimmer 1.5 30B (`mg` / `engine-mg/`).** The other engines from upstream are included unchanged as two-card/other-card builds; the compatibility table below is where we track and fill in the 3-card ports as they land.
 
 ## Test rig
 
@@ -20,7 +20,7 @@ A **3-card Tesla P100 16 GB** engine workspace, forked from [Megla123/Scream-P10
 | `q4e` (`engine-q4e/`) | Qwen4-35B-A3B | 🚧 Planned | TBD (3-card) | TBD (3-card) | 768k upstream | upstream two-card; port later |
 | `hy41` (`engine-hy41/`) | Hy4.1 flash 220B, INT4 + Engram | 🚧 Planned | TBD (3-card) | TBD (3-card) | 512k upstream | **Engram table lives on SSD, not RAM**; upstream two-card |
 | `ds4` (`engine-ds4/`) | DeepSeek V4 Flash 284B / V4.1 Flash 552B | 🚧 Planned | TBD (3-card) | TBD (3-card) | 64k+ upstream | Engram/table on SSD, not RAM; upstream two-card test build |
-| `mg` (`engine-mg/`) | Muse Glimmer 1.5 30B dense | 🚧 Planned | TBD (3-card) | TBD (3-card) | 1M upstream | upstream two-card |
+| **`mg`** (`engine-mg/`) | **Muse Glimmer 1.5** 30B dense, Q4_K | ✅ Working | **~60 tok/s** raw; **83–131 tok/s** with DFlash 2 drafts (server chat; 116 tok/s first reply) | **~315–322 tok/s** (chunks of 1024; 882-token read 322 tok/s; 118–645-token turns 268–315 tok/s) | up to 1M (262k tested through server) | ~5.1–7.4 GiB VRAM/card depending on context (7.36 GiB at 262k + 0.80 GiB drafter); Q4_K only (Q4_K_M has Q6_K); CPU vision (no spare GPU) |
 | `ink2` (`engine-inkling2/`) | Inkling 2 Mini 26B | 🚧 Planned | TBD (3-card) | TBD (3-card) | 256k/512k upstream | upstream two-card / one-card |
 | `strata-split-2` (`engine/`) | Qwen3.8-Flash-Next 125B / Edge0-145B | 🚧 Planned | TBD (3-card) | TBD (3-card) | 512k upstream | upstream two-card |
 
@@ -43,6 +43,21 @@ All layers run over all three P100s: GDP heads 8/8/8; MQA query heads 6/5/5 in 6
 | Vision (BF16 mmproj) | 988 rows in **3.7 s** warm / 8.6 s first picture including encoder load |
 
 Short cold first replies are slower because missing expert slices are copied from RAM over PCIe. Uniform padding adds ~12.5 % extra expert/attention work; output matches within float error and kernel sweeps keep the same top token / tiny KL across alternate paths. Exact two-card bit-for-bit output is not a goal of the 3-card build. Vision grids with fewer patch rows than cards fall back to the CPU encoder.
+
+## Current 3-card engine: Muse Glimmer 1.5 30B
+
+All 52 layers run over all three P100s: the dense FFN width 19,968 splits exactly (6,656 columns/card); 32 query heads split 16 / 8 / 8 in 16 query-head slots/card (cards 1 and 2 zero-pad their extra 8 heads), with KV head 0 on card 0 and KV head 1 on cards 1 and 2; Wo's input columns are padded to match; the output vocabulary splits 67,360 / 67,360 / 67,328 rows (padded row size 67,360). Partials from Wo and Wdown exchange through per-source P2P inboxes and are added in card order (0, 1, 2), so every card keeps the same hidden state bit for bit. DFlash 2 drafter, snapshots and conversation parking are 3-card too. Vision uses the CPU encoder (the 3-card engine keeps no spare GPU).
+
+| Muse Glimmer speed (production build, 125 W/card) | Result |
+|---|---:|
+| Model load (Q4_K, 3 cards) | ~10 s page-cache warm · ~45 s first cold load |
+| Reading 882-token prompt (halves default) | **322 tok/s** (256 tok/s with `MG_HALVES=0`) |
+| Server prompt read (645 / 118 tokens) | **315 / 268 tok/s** |
+| Writing without drafts / with DFlash 2 drafts (server) | **~60–62 tok/s** raw · **83–131 tok/s** (116 tok/s first reply) |
+| VRAM per card, ctx 262,144, Q4_K | 7.36 GiB target + 0.80 GiB drafter |
+
+- Verified across paths: chunk, window, one-token, halves, `MG_XDMA=0`, `MG_LR=0` and `MG_XCHG=host` all produce the same greedy reply; drafting produces the same tokens as no drafts; server chat, streaming, sampling, tool call and vision tested; conversation back/parking test passed 7/7 same replies.
+- The engine loads the Q4_K GGUF (the Q4_K_M file contains Q6_K tensors this engine does not support).
 
 ## RAM budget (our measured usage)
 
@@ -67,6 +82,7 @@ export CUDA=/path/to/cuda-12.9   # CUDA 12.x with sm_60 support
 export PATH="$CUDA/bin:$PATH"
 export CXX=g++-13
 bash engine-m5n/build.sh          # -> engine-m5n/m5n; log in engine-m5n/m5n.log
+bash engine-mg/build.sh           # -> engine-mg/mg; log in engine-mg/mg.log
 ```
 
 The binary and logs are gitignored.
@@ -103,8 +119,9 @@ Common switches: `M5N_CHUNK` (4096), `M5N_PF_HALF` (auto → 1 on sm_60; 0 = FP3
 ## Status / roadmap
 
 - [x] 3-card `engine-m5n` for Mistral 5 Nano (all layers, MTP, vision, parking/snapshots, P2P exchange).
+- [x] 3-card `engine-mg` for Muse Glimmer 1.5 30B (dense split, DFlash 2 drafter, snapshots/parking, P2P exchange).
 - [x] CUDA sm_60 build with sassfix/sassperm; 3-card server, web UI and telemetry.
-- [ ] Port `q4e`, `hy41`, `ds4`, `mg`, `ink2`, `strata-split-2` to 3 cards and fill in their table rows.
+- [ ] Port `q4e`, `hy41`, `ds4`, `ink2`, `strata-split-2` to 3 cards and fill in their table rows.
 - [ ] 3-card Engram/SSD-tier support for future Engram models.
 
 Fork of [Megla123/Scream-P100](https://github.com/Megla123/Scream-P100); upstream two-card engines and history remain there.

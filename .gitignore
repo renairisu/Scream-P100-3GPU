@@ -36,3 +36,5 @@ __pycache__/
 # Local convenience launchers (machine-specific paths/data)
 /start.sh
 /start-250w.sh
+/start-mistral-5.sh
+/start-muse-glimmer.sh

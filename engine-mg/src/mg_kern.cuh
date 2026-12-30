@@ -22,10 +22,21 @@
 
 namespace mg {
 
-constexpr int NC = 2, N = 6656, NL = 52, NH = 32, NKV = 2, HD = 128, FF = 19968, VOCAB = 202048;
-constexpr int QHC = NH / NC, QC = QHC * HD, FFC = FF / NC, VH = VOCAB / NC;
+constexpr int NC = 3, N = 6656, NL = 52, NH = 32, NKV = 2, HD = 128, FF = 19968, VOCAB = 202048;
+// 32 query heads (2 GQA heads of 16) do not split over 3 cards: each card has 16 query-head slots for one KV head.
+// Card 0 runs heads 0..15 on KV 0; cards 1 and 2 run heads 16..23 and 24..31 on KV 1, with the other 8 slots zero-padded.
+// Wo's input columns and the output head are padded the same way (Wdown's width 19968 splits exactly: 6656 a card).
+constexpr int QHC = NH / NKV, QC = QHC * HD, FFC = FF / NC;
+constexpr int HSTART[NC] = {0, 16, 24};
+constexpr int HCOUNT[NC] = {16, 8, 8};
+constexpr int KVHEAD[NC] = {0, 1, 1};
+constexpr int VH = 67360;   // padded vocabulary rows a card (multiple of 32 for IL32; 2*67360 + 67328 = 202048)
+constexpr int VSTART[NC] = {0, VH, 2 * VH};
+constexpr int VCOUNT[NC] = {VH, VH, VOCAB - 2 * VH};
+static_assert(NH == NKV * QHC && FF % NC == 0, "muse-glimmer: split shapes");
+static_assert(VCOUNT[NC - 1] > 0 && VCOUNT[NC - 1] <= VH && VCOUNT[NC - 1] % 32 == 0 && VSTART[NC - 1] + VCOUNT[NC - 1] == VOCAB, "vocab split");
 constexpr int QK = 256, QB = 144;                  // Q4_K: 256 values, 144 bytes
-constexpr int NBN = N / QK, NBO = QC / QK, NBD = FFC / QK;   // blocks a row: 26 (input N), 8 (Wo's input on a card), 39 (Wdown's)
+constexpr int NBN = N / QK, NBO = QC / QK, NBD = FFC / QK;   // blocks a row: 26 (input N), 8 (Wo's input on a card), 26 (Wdown's)
 
 constexpr float EPS = 1e-5f, EPS_POST = 1e-8f;
 
@@ -327,7 +338,7 @@ __global__ void __launch_bounds__(WPB * 32) k_mv16(const uint8_t* __restrict__ W
 // q | k | v | gate, stride floats apart
 __global__ void __launch_bounds__(128) k_qk(float* __restrict__ qkvg, int stride, const float* __restrict__ qw, const float* __restrict__ kw,
                                             int pos0, int rope, float base, __half* __restrict__ Kc, __half* __restrict__ Vc, int cap,
-                                            const int* __restrict__ dtok, int h0 = 0) {   // dtok (graphs): pos0 = dtok[0] on the card; h0: the first head (QHC: only K and V)
+                                            const int* __restrict__ dtok, int h0 = 0, int hlim = QHC) {   // dtok (graphs): pos0 = dtok[0] on the card; h0: the first head (QHC: only K and V)
     __shared__ float red[32], sv[HD];
     if (dtok) pos0 = dtok[0];
     const int h = blockIdx.x + h0, t = threadIdx.x, pos = pos0 + blockIdx.y;
@@ -335,6 +346,11 @@ __global__ void __launch_bounds__(128) k_qk(float* __restrict__ qkvg, int stride
     float* x = h < QHC ? row + h * HD : row + QC;
     const float* w = h < QHC ? qw : kw;
     float val = x[t];
+    if (h < QHC && h >= hlim) {   // a padded head: zero query and a gate far below any real one (sigmoid -> 0)
+        x[t] = 0.f;
+        row[QC + 2 * HD + h * HD + t] = -1000.f;
+        return;
+    }
     const float sc = rsqrtf(block_sum(val * val, red) / HD + EPS);
     val = val * sc * w[t];
     if (rope) {
@@ -710,10 +726,11 @@ __global__ void __launch_bounds__(HD) k_attn_comb(const float* __restrict__ part
 // Grid T blocks of 1024
 constexpr int XSLOTS = 2;
 struct Xch {
-    unsigned long long* send;          // the other card's inbox
-    const unsigned long long* recv;    // this card's inbox
-    size_t slot;                       // words a slot (the largest chunk x N)
+    unsigned long long* send[NC];          // this card's source region in each peer's inbox
+    const unsigned long long* recv[NC];    // each peer's source region in this card's inbox
+    size_t slot;                           // words a slot (the largest chunk x N)
 };
+struct XchD { const float* r[NC]; };       // reading's peer partials (the copy engine's dinbox)
 __device__ __forceinline__ float x_wait(const volatile unsigned long long* o, size_t i, unsigned k) {
     unsigned long long w = o[i];
     if ((unsigned) (w >> 32) != k + 1) {
@@ -743,9 +760,15 @@ __global__ void __launch_bounds__(1024) k_join(const float* __restrict__ part, X
     const int t = blockIdx.x;
     const size_t base = (size_t) (k % XSLOTS) * X.slot + (size_t) t * N, row = (size_t) t * N;
     constexpr int PT = (N + 1023) / 1024;
-    for (int j = 0; j < PT && !sent; ++j) {
+    float mine[PT];
+    for (int j = 0; j < PT; ++j) {
         const int i = threadIdx.x + 1024 * j;
-        if (i < N) X.send[base + i] = ((unsigned long long) (k + 1) << 32) | __float_as_uint(pt(row + i));
+        if (i < N) {
+            mine[j] = pt(row + i);
+            if (!sent)
+                for (int d = 0; d < NC; ++d)
+                    if (d != c) X.send[d][base + i] = ((unsigned long long) (k + 1) << 32) | __float_as_uint(mine[j]);
+        }
     }
     float s[PT], sq = 0.f;
 #pragma unroll
@@ -753,8 +776,15 @@ __global__ void __launch_bounds__(1024) k_join(const float* __restrict__ part, X
         const int i = threadIdx.x + 1024 * j;
         s[j] = 0.f;
         if (i < N) {
-            const float o = x_wait(X.recv, base + i, k), m = pt(row + i);
-            s[j] = c == 0 ? m + o : o + m;
+            float p[NC];
+            p[c] = mine[j];
+#pragma unroll
+            for (int d = 0; d < NC; ++d)
+                if (d != c) p[d] = x_wait(X.recv[d], base + i, k);
+            float sm = p[0];
+#pragma unroll
+            for (int d = 1; d < NC; ++d) sm += p[d];
+            s[j] = sm;
             sq = fmaf(s[j], s[j], sq);
         }
     }
@@ -782,7 +812,7 @@ __global__ void __launch_bounds__(1024) k_join(const float* __restrict__ part, X
 }
 // k_join_dma (20 Dec, reading): the same sums as k_join, but the other card's partials (f32, no counts) are already in this card's
 // own memory: a copy engine moved them (cudaMemcpyPeerAsync) and the stream waited on the other card's event. Grid T blocks of 1024
-__global__ void __launch_bounds__(1024) k_join_dma(const float* __restrict__ part, const float* __restrict__ other, int c, float* __restrict__ x,
+__global__ void __launch_bounds__(1024) k_join_dma(const float* __restrict__ part, XchD O, int c, float* __restrict__ x,
                                                    const float* __restrict__ pw, const float* __restrict__ wn, float* __restrict__ xa,
                                                    __half* __restrict__ xa16) {
     __shared__ float red[32];
@@ -794,8 +824,13 @@ __global__ void __launch_bounds__(1024) k_join_dma(const float* __restrict__ par
         const int i = threadIdx.x + 1024 * j;
         s[j] = 0.f;
         if (i < N) {
-            const float o = other[row + i], m = part[row + i];
-            s[j] = c == 0 ? m + o : o + m;
+            float p[NC];
+#pragma unroll
+            for (int d = 0; d < NC; ++d) p[d] = d == c ? part[row + i] : O.r[d][row + i];
+            float sm = p[0];
+#pragma unroll
+            for (int d = 1; d < NC; ++d) sm += p[d];
+            s[j] = sm;
             ss = fmaf(s[j], s[j], ss);
         }
     }
@@ -845,6 +880,14 @@ __global__ void k_swiglu16(const float* __restrict__ gu, __half* __restrict__ h1
 }
 __global__ void k_probe(unsigned long long* p, int n, unsigned long long seed) {
     for (int i = blockIdx.x * blockDim.x + threadIdx.x; i < n; i += gridDim.x * blockDim.x) p[i] = seed + (unsigned long long) i * 2654435761ull;
+}
+// logits: cap tanh(l * scale / cap), rows of n valid logits ldy floats apart (a card's vocabulary slice)
+__global__ void k_softcap_t(float* __restrict__ l, int ldy, int n, float scale, float cap) {
+    const int i = blockIdx.x * blockDim.x + threadIdx.x, t = blockIdx.y;
+    if (i < n) {
+        float& v = l[(size_t) t * ldy + i];
+        v = cap > 0.f ? cap * tanhf(v * scale / cap) : v * scale;
+    }
 }
 // logits: cap tanh(l * scale / cap)
 __global__ void k_softcap(float* __restrict__ l, int n, float scale, float cap) {

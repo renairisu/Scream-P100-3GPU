@@ -1,6 +1,7 @@
-# engine-mg: Muse Glimmer 1.5 30B on two Tesla P100
+# engine-mg: Muse Glimmer 1.5 30B on three Tesla P100 (3-card fork)
 
-Our own CUDA engine for Meta's Muse Glimmer 1.5 on two P100 16 GB cards (sm_60), written from scratch on 20 Dec 2026.
+Our own CUDA engine for Meta's Muse Glimmer 1.5 on three P100 16 GB cards (sm_60), written from scratch on 20 Dec 2026.
+This fork splits every layer across all three cards; the speed table and notes below are from the upstream two-card build, current 3-card measurements are in the root README.
 
 - The model is a dense 30B in the `muse-glimmer` GGUF, with INT4 weights stored losslessly as Q4_K.
 - The math follows llama.cpp's `src/models/muse-glimmer.cpp`.
@@ -52,30 +53,32 @@ Our own CUDA engine for Meta's Muse Glimmer 1.5 on two P100 16 GB cards (sm_60),
   - writing uses other kernels (`k_lr`, `k_wattn`), so its last bits differ; the KL against llama.cpp is the same (0.0013);
   - with drafts and without them, 20 of 20 greedy replies are the same tokens (28 of 28 others the same as the first drafter build's),
     and a token's logits are the same in a window of 1, 2, 3, 5 or 8 at depths of 300, 2,200 and 5,000 tokens.
-- **Pictures (22 Dec 2026, live-verified):** `--mmproj` encodes images on the CPU by llama.cpp's mtmd (`serve/mg_vis`, Glimmer's 50-layer projector) and the engine reads the rows as `GENI`; `MG_VIS_MAX_TOKENS` (1024) caps a picture's rows, at about 112 ms a row on 14 cores. A 1600×900 photo and a 64×64 PNG both answered correctly through the live server, with the second turn reusing the cached image prefix. `--vis-gpu` (or `MG_VIS_GPU`) encodes on a third GPU (CUDA device 2) instead, with `mg_vis-gpu` built from a separate CUDA sm_60 llama.cpp (`build/llama-cuda60/`, CPU build untouched, `GGML_CUDA_FORCE_CUBLAS=ON` so cuBLAS computes in F32: Pascal's fp16 path overflows this projector's q8_0 down-projection): the 1008-row photo takes ~3.7 s instead of ~113 s and about 2.2 GiB on that card alone; CPU stays the default. JPEGs are re-encoded as PNG first (`_as_stb_friendly`): stb_image rejects some progressive JPEGs and mtmd's ffmpeg fallback then drops the still. Pillow is used for the re-encode; without it JPEGs pass through unchanged and some progressive JPEGs may fail. The llama.cpp build must be `b4db4ebf8` or newer (the Glimmer projector arrived in ggml-org/llama.cpp#35153; engine-m5n's `b8cf501a3` is too old and stops with `unknown projector type: muse-glimmer-1.5`); `7e9975545` tested. On our two P100s at 125 W, with 14 CPU threads: 384 rows in 37 s, 1,008 rows in 99 s, and a second question about the same picture in 2.4 s.
+- **Pictures (22 Dec 2026, live-verified):** `--mmproj` encodes images on the CPU by llama.cpp's mtmd (`serve/mg_vis`, Glimmer's 50-layer projector) and the engine reads the rows as `GENI`; `MG_VIS_MAX_TOKENS` (1024) caps a picture's rows, at about 112 ms a row on 14 cores. A 1600×900 photo and a 64×64 PNG both answered correctly through the live server, with the second turn reusing the cached image prefix. `--vis-gpu` (or `MG_VIS_GPU`) encodes on an extra GPU (CUDA device `MG_VIS_GPU_DEVICE`, default 3; the 3-card engine uses devices 0-2) instead, with `mg_vis-gpu` built from a separate CUDA sm_60 llama.cpp (`build/llama-cuda60/`, CPU build untouched, `GGML_CUDA_FORCE_CUBLAS=ON` so cuBLAS computes in F32: Pascal's fp16 path overflows this projector's q8_0 down-projection): the 1008-row photo takes ~3.7 s instead of ~113 s and about 2.2 GiB on that card alone; CPU stays the default. JPEGs are re-encoded as PNG first (`_as_stb_friendly`): stb_image rejects some progressive JPEGs and mtmd's ffmpeg fallback then drops the still. Pillow is used for the re-encode; without it JPEGs pass through unchanged and some progressive JPEGs may fail. The llama.cpp build must be `b4db4ebf8` or newer (the Glimmer projector arrived in ggml-org/llama.cpp#35153; engine-m5n's `b8cf501a3` is too old and stops with `unknown projector type: muse-glimmer-1.5`); `7e9975545` tested. On our two P100s at 125 W, with 14 CPU threads: 384 rows in 37 s, 1,008 rows in 99 s, and a second question about the same picture in 2.4 s.
 
-## Layout on the cards
+## Layout on the cards (3-card fork)
 
 - Card c holds:
-  - query heads 16c..16c+15 and KV head c (one GQA group each), and the gate rows of its heads;
-  - the input columns of Wo for its heads;
-  - half of the FFN's hidden width (gate | up rows, Wdown's columns);
-  - half of the vocabulary;
-  - half of the drafter, split the same way (1.0 GiB).
-- After Wo and after Wdown the partials meet. Both cards add card 0's and card 1's in the same order, so both keep the same hidden
-  state bit for bit.
+  - query heads 0..15 (card 0), 16..23 (card 1) and 24..31 (card 2) in 16 query-head slots, 8 zero-padded on cards 1/2; card 0
+    runs KV head 0 and cards 1/2 both run KV head 1 (KV head 1 is duplicated there); the gate rows of its query heads;
+  - the input columns of Wo for its query heads, zero-padded to 16 slots;
+  - one third of the FFN's hidden width (6,656 columns: gate | up rows, Wdown's columns);
+  - one third of the vocabulary: rows 67,360 / 67,360 / 67,328 of the padded 67,360-row head;
+  - one third of DFlash 2: query heads 16 / 8 / 8, KV heads 4 / 2 / 2 in the 4 KV slots a card, fc rows 2,240 / 2,208 / 2,208
+    (about 0.8 GiB).
+- After Wo and after Wdown the partials meet. All three cards add card 0's, card 1's and card 2's in that order, so all keep the
+  same hidden state bit for bit.
   - Writing: the floats go card to card over P2P as they are, two to an 8-byte store (`k_joinp`, which also makes the next RMS norm).
     A slot that has not arrived yet holds a NaN pattern no product can give, and the reader puts it back.
-  - Reading: a copy engine moves the f32 partials (`k_join_dma`). A chunk runs as two halves of 512 tokens on two streams
-    (`MG_HALVES`): while one half's partials cross, the other half computes.
+  - Reading: a copy engine moves the f32 partials into each peer's per-source inbox (`k_join_dma`), two peers per card. A chunk runs
+    as two halves of 128-token multiples on two streams (`MG_HALVES`): while one half's partials cross, the other half computes.
 
 ## The drafter (DFlash 2)
 
 `--drafter dflash-Muse-Glimmer-1.5-30B-INT4-Q4_K.gguf` (the server's option too, or `MG_DRAFTER`) loads Meta's drafter from the
 model's own GGUF repository. It has 5 layers of the model's width, and drafts a block of tokens at once.
 
-- **A round:** the block runs on both cards, the host walks the selector's lattice over the 16 best tokens of each position, and the
-  model checks the drafts in one window of up to 8 tokens. The tokens that stand are the ones the model would have written.
+- **A round:** the block runs on all three cards, the host walks the selector's lattice over the 16 best tokens of each position, and
+  the model checks the drafts in one window of up to 8 tokens. The tokens that stand are the ones the model would have written.
 - **How many drafts:** chosen each round from the drafter's own confidence and the measured time of a window of 1..8 tokens, so a hard
   passage costs little. How often a draft of a given confidence stands was measured on 7,719 positions of 20 replies, and the engine
   corrects that table by what it sees in the running reply: code the drafter knows well gets more drafts, free prose fewer.

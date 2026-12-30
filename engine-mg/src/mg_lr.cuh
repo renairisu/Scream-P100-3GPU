@@ -208,8 +208,8 @@ __global__ void __launch_bounds__(1024) k_lrprep(const float* __restrict__ x0, i
 // words. The kernel also makes the next product's vector (k_lrprep's work) from the new residual: one launch instead of two.
 constexpr unsigned XNIL = 0xFFFFFFFFu;
 struct XchF {
-    float* send;     // the other card's inbox [XSLOTS][WMAXB][N]
-    float* recv;     // this card's
+    float* send[NC];   // this card's source region in each peer's inbox [NC][XSLOTS][WMAXB][N]
+    float* recv[NC];   // each peer's source region in this card's inbox
 };
 __device__ __forceinline__ float4 f4mul(float4 a, float4 b) { return make_float4(a.x * b.x, a.y * b.y, a.z * b.z, a.w * b.w); }
 __device__ __forceinline__ float4 f4scale(float4 a, float s) { return make_float4(a.x * s, a.y * s, a.z * s, a.w * s); }
@@ -284,8 +284,8 @@ __device__ __forceinline__ void x_recv(float* recv, const unsigned long long* re
         q[0] = ~0ull;
     }
 }
-// s = the two cards' partials (nseg column parts ss floats apart); x += rms(s, 1e-8) pw; the next product's vector rms(x) wn into P.
-// Grid T blocks of 1024
+// s = all cards' partials (nseg column parts ss floats apart), added in card order; x += rms(s, 1e-8) pw; the next product's
+// vector rms(x) wn into P. Grid T blocks of 1024
 template <int W, int NSEG>
 __global__ void __launch_bounds__(1024) k_joinp(const float* __restrict__ part, size_t ss, XchF X, Xch XW, unsigned k, int c,
                                                 float* __restrict__ x, const float* __restrict__ pw, const float* __restrict__ wn, LrX P) {
@@ -317,18 +317,32 @@ __global__ void __launch_bounds__(1024) k_joinp(const float* __restrict__ part, 
 #pragma unroll
             for (int s = 1; s < NSEG; ++s) v[j][w] += W == 2 ? p[s][j][w] : part[(size_t) s * ss + row + i + w];
         }
-        x_send<W>(X.send, XW.send, slot + i, v[j], k);
+#pragma unroll
+        for (int d = 0; d < NC; ++d)
+            if (d != c) x_send<W>(X.send[d], XW.send[d], slot + i, v[j], k);
     }
 #pragma unroll
     for (int j = 0; j < J; ++j) {
         const int i = W * (u + 1024 * j);
         if (i >= N) continue;
-        float o[W];
-        x_recv<W>(X.recv, XW.recv, slot + i, o, k);
+        float pv[NC][W];
+#pragma unroll
+        for (int w = 0; w < W; ++w) pv[c][w] = v[j][w];
+#pragma unroll
+        for (int d = 0; d < NC; ++d) {
+            if (d == c) continue;
+            float o[W];
+            x_recv<W>(X.recv[d], XW.recv[d], slot + i, o, k);
+#pragma unroll
+            for (int w = 0; w < W; ++w) pv[d][w] = o[w];
+        }
 #pragma unroll
         for (int w = 0; w < W; ++w) {
-            v[j][w] = c == 0 ? v[j][w] + o[w] : o[w] + v[j][w];
-            sq = fmaf(v[j][w], v[j][w], sq);
+            float sm = pv[0][w];
+#pragma unroll
+            for (int d = 1; d < NC; ++d) sm += pv[d][w];
+            v[j][w] = sm;
+            sq = fmaf(sm, sm, sq);
         }
     }
     const float sc = rsqrtf(block_sum(sq, red) / N + EPS_POST);
@@ -366,10 +380,10 @@ __global__ void __launch_bounds__(1024) k_joinp(const float* __restrict__ part, 
     lr_store(P, t, NBN, u, on, lo, hi, mx);
 }
 // k_argmax for T rows of n logits (grid T): out[2 t] = the largest, out[2 t + 1] = base + its index
-__global__ void __launch_bounds__(1024) k_argmax_t(const float* __restrict__ l0, int n, int base, float* __restrict__ out) {
+__global__ void __launch_bounds__(1024) k_argmax_t(const float* __restrict__ l0, int ld, int n, int base, float* __restrict__ out) {
     __shared__ float bv[32];
     __shared__ int bi[32];
-    const float* l = l0 + (size_t) blockIdx.x * n;
+    const float* l = l0 + (size_t) blockIdx.x * ld;
     float v = -INFINITY;
     int idx = 0;
     for (int i = threadIdx.x; i < n; i += blockDim.x)
@@ -394,7 +408,7 @@ __global__ void __launch_bounds__(1024) k_argmax_t(const float* __restrict__ l0,
 // go back in place (part 0). Grid (QHC + 1, T)
 __global__ void __launch_bounds__(128) k_qkw(float* __restrict__ qkvg, int stride, const float* __restrict__ qw, const float* __restrict__ kw,
                                              int pos0, int rope, float base, __half* __restrict__ Kc, __half* __restrict__ Vc, int cap,
-                                             size_t ss) {
+                                             size_t ss, int hlim = QHC) {
     __shared__ float red[32], sv[HD];
     const int h = blockIdx.x, t = threadIdx.x, pos = pos0 + blockIdx.y;
     float* row = qkvg + (size_t) blockIdx.y * stride;
@@ -406,7 +420,8 @@ __global__ void __launch_bounds__(128) k_qkw(float* __restrict__ qkvg, int strid
         for (int s = 1; s < SG_QKV; ++s) a[0] += a[s];
         return a[0];
     };
-    const float own2 = pt(h < QHC ? QC + 2 * HD + h * HD + t : QC + HD + t);   // the gate, or V: loaded with the first
+    float own2 = pt(h < QHC ? QC + 2 * HD + h * HD + t : QC + HD + t);   // the gate, or V: loaded with the first
+    if (h < QHC && h >= hlim) own2 = -1000.f;   // padded head: sigmoid(gate) -> 0, so its Wo columns (zero too) add nothing
     const int o = h < QHC ? h * HD : QC;
     const float* w = h < QHC ? qw : kw;
     float val = pt(o + t);

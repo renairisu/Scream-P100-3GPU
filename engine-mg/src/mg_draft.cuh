@@ -4,6 +4,14 @@
 // over the selector's lattice here.
 #pragma once
 
+// DFlash 2 split over three cards: query heads 16 / 8 / 8 as the target (4 query heads a KV head), 8 KV heads in
+// slots 4 / 2 / 2 of the card's 4 KV slots (padded with zeros); fc's N rows split in whole IL32 groups (2240 + 2208 + 2208)
+constexpr int D2KV_START[NC] = {0, 4, 6};
+constexpr int D2KV_COUNT[NC] = {4, 2, 2};
+constexpr int F2START[NC] = {0, 2240, 4448};
+constexpr int F2COUNT[NC] = {2240, 2208, 2208};
+constexpr int F2MAX = 2240;
+
 struct Drafter {
     Model& M;
     Engine& E;
@@ -131,12 +139,15 @@ struct Drafter {
         CK(cudaSetDevice(c));
         const size_t v0 = K.vram;
         const int kv = D2KV * HD;
+        const int64_t qr0 = (int64_t) HSTART[c] * HD, qn = (int64_t) HCOUNT[c] * HD, qpad = (int64_t) (QHC - HCOUNT[c]) * HD;
+        const int64_t kr0 = (int64_t) D2KV_START[c] * HD, kn = (int64_t) D2KV_COUNT[c] * HD, kpad = (int64_t) (D2KV - D2KV_COUNT[c]) * HD;
         for (int il = 0; il < D2L; ++il) {
             Lay& L = d.L[il];
             auto t = [&](const char* n) -> const q4e::GTensor& { return g.t("blk." + std::to_string(il) + "." + n); };
-            L.qkv = up_cat(K, {{&t("attn_q.weight"), (int64_t) QC * c, QC}, {&t("attn_k.weight"), (int64_t) kv * c, kv}, {&t("attn_v.weight"), (int64_t) kv * c, kv}});
+            L.qkv = up_cat(K, {{&t("attn_q.weight"), qr0, qn}, zrows(qpad), {&t("attn_k.weight"), kr0, kn}, zrows(kpad),
+                                {&t("attn_v.weight"), kr0, kn}, zrows(kpad)});
             L.kv = L.qkv, L.kv.rows = 2 * kv, L.kv.d = L.qkv.d + (size_t) QC * L.qkv.nb * QB;   // IL32: whole groups of 32 rows follow each other
-            L.o = up_cols(K, t("attn_output.weight"), NBO * c, NBO);
+            L.o = up_o_cols(K, t("attn_output.weight"), c);
             L.gu = up_cat(K, {{&t("ffn_gate.weight"), (int64_t) FFC * c, FFC}, {&t("ffn_up.weight"), (int64_t) FFC * c, FFC}});
             L.fd = up_cols(K, t("ffn_down.weight"), NBD * c, NBD);
             L.pa = up_h(K, t("attn_conv_proj.weight")), L.pf = up_h(K, t("ffn_conv_proj.weight"));
@@ -145,7 +156,7 @@ struct Drafter {
             L.ab = up_f32(K, t("attn_conv_base")), L.fb = up_f32(K, t("ffn_conv_base"));
             L.K = halloc(K, (size_t) D2RING * kv), L.V = halloc(K, (size_t) D2RING * kv);
         }
-        d.fc = up_rows(K, g.t("fc.weight"), (int64_t) N / 2 * c, N / 2);
+        d.fc = up_rows(K, g.t("fc.weight"), F2START[c], F2COUNT[c]);
         if (c == 0) d.sel = up_h(K, g.t("selector_hidden.weight"));
         d.encn = up_f32(K, g.t("enc.output_norm.weight")), d.outn = up_f32(K, g.t("output_norm.weight"));
         d.maskrow = falloc(K, N);
@@ -156,7 +167,7 @@ struct Drafter {
         const size_t P = PIECE, W = WMAX;
         d.x = falloc(K, P * N), d.xn = falloc(K, P * N), d.cx = falloc(K, W * N), d.dyn = falloc(K, W * D2DYN), d.dynp = falloc(K, W * D2DYN * D2SEG);
         d.qkv = falloc(K, 6 * W * D2QKV), d.o = falloc(K, W * QC), d.gu = falloc(K, 6 * W * 2 * FFC), d.logits = falloc(K, W * VH);
-        d.ap = falloc(K, W * D2H * (D2WIN / WT + 3) * APART), d.half = falloc(K, P * N / 2), d.kvb = falloc(K, P * 2 * kv);
+        d.ap = falloc(K, W * D2H * (D2WIN / WT + 3) * APART), d.half = falloc(K, P * F2MAX), d.kvb = falloc(K, P * 2 * kv);
         d.tv1 = falloc(K, W * D2TS * D2K), d.tv = falloc(K, W * D2K), d.gate = falloc(K, W * D2R), d.gatep = falloc(K, W * D2R * D2SEG);
         d.ti1 = (int*) falloc(K, W * D2TS * D2K), d.ti = (int*) falloc(K, W * D2K);
         K.wfeat = falloc(K, W * D2FC), K.rfeat = halloc(K, (size_t) M.tmax * D2FC);
@@ -178,9 +189,10 @@ struct Drafter {
         A = book("selector_predecessor.weight"), B = book("selector_successor.weight");
         CK(cudaHostAlloc((void**) &hx, N * 4, cudaHostAllocPortable));
         CK(cudaHostAlloc((void**) &hgate, (size_t) WMAX * D2R * 4, cudaHostAllocPortable));
-        std::thread t1([&]() { load(1); });
+        std::vector<std::thread> th;
+        for (int c = 1; c < NC; ++c) th.emplace_back([this, c]() { load(c); });
         load(0);
-        t1.join();
+        for (auto& t : th) t.join();
         own_rows = R <= 0;
         R = own_rows ? 4 : std::max(2, std::min(R, WMAX));
         E.before_window = [this](int c) {
@@ -211,8 +223,9 @@ struct Drafter {
         Card& K = M.cards[c];
         Dev& d = D[c];
         k_lrprep<0, D2FC / QK><<<n, 1024, 0, K.st>>>(K.wfeat, D2FC, d.fc.nb, d.lx);
-        E.lr_T(K, Engine::D2FCK, d.fc, d.lx, n, d.half, N / 2);
-        k_d2_half<<<cdiv(n * N, 256), 256, 0, K.st>>>(d.half, n, c, K.part, E.seg[Engine::D2FCK], (size_t) n * (N / 2));
+        const int fr = d.fc.rows;
+        E.lr_T(K, Engine::D2FCK, d.fc, d.lx, n, d.half, fr);
+        k_d2_half<<<cdiv(n * N, 256), 256, 0, K.st>>>(d.half, n, F2START[c], fr, fr, K.part, E.seg[Engine::D2FCK], (size_t) n * fr);
         joinp<1>(K, n, nullptr, nullptr, d.x, d.encn, d.xn);
         kv_of(K, d, pos0, n);
     }
@@ -223,8 +236,9 @@ struct Drafter {
         CK(cudaSetDevice(c));
         for (int a = r0; a < T; a += PIECE) {
             const int n = std::min(PIECE, T - a);
-            gemm_q4k(d.fc.d, d.fc.rows, d.fc.nb, K.rfeat + (size_t) a * D2FC, n, d.half, N / 2, K.st);
-            k_d2_half<<<cdiv(n * N, 256), 256, 0, K.st>>>(d.half, n, c, K.part);
+            const int fr = d.fc.rows;
+            gemm_q4k(d.fc.d, d.fc.rows, d.fc.nb, K.rfeat + (size_t) a * D2FC, n, d.half, fr, K.st);
+            k_d2_half<<<cdiv(n * N, 256), 256, 0, K.st>>>(d.half, n, F2START[c], fr, fr, K.part);
             k_d2_join<<<n, 1024, 0, K.st>>>(K.part, K.X, K.jk++, c, nullptr, nullptr, d.x, d.encn, d.xn);
             k_rms_t<<<n, 1024, 0, K.st>>>(d.x, d.encn, nullptr, K.xa16, N, EPS);
             kv_of(K, d, pos0 + a, n);
@@ -326,9 +340,9 @@ struct Drafter {
             joinp<SG_D>(K, R, d.dyn, L.fb + 2 * N, d.x, il + 1 < D2L ? d.L[il + 1].an : d.outn, d.xn);
         }
         const float* hid = d.xn + N;
-        const int n = R - 1, span = cdiv(VH, D2TS);
+        const int n = R - 1, vc = VCOUNT[c], span = cdiv(vc, D2TS);
         E.lr<0>(K, Engine::HEAD, K.out, hid, N, n, d.logits, VH);
-        k_d2_top16<<<dim3(n, D2TS), 128, 0, K.st>>>(d.logits, nullptr, VH, VH, span, c * VH, d.tv1, d.ti1);
+        k_d2_top16<<<dim3(n, D2TS), 128, 0, K.st>>>(d.logits, nullptr, VH, vc, span, VSTART[c], d.tv1, d.ti1);
         k_d2_top16<<<dim3(n, 1), 128, 0, K.st>>>(d.tv1, d.ti1, D2TS * D2K, D2TS * D2K, D2TS * D2K, 0, d.tv, d.ti);
         CK(cudaMemcpyAsync(htv[c], d.tv, (size_t) n * D2K * 4, cudaMemcpyDeviceToHost, K.st));
         CK(cudaMemcpyAsync(hti[c], d.ti, (size_t) n * D2K * 4, cudaMemcpyDeviceToHost, K.st));
@@ -357,12 +371,25 @@ struct Drafter {
         for (int e = 0; e < k; ++e) {
             float u[D2K], s[D2K], ag[D2R];
             int id[D2K];
-            const float *v0 = htv[0] + e * D2K, *v1 = htv[1] + e * D2K;
-            const int *i0 = hti[0] + e * D2K, *i1 = hti[1] + e * D2K;
-            for (int j = 0, a = 0, b = 0; j < D2K; ++j) {
-                const bool first = b >= D2K || (a < D2K && v0[a] >= v1[b]);
-                u[j] = first ? v0[a] : v1[b];
-                id[j] = first ? i0[a++] : i1[b++];
+            const float* vv[NC];
+            const int* ii[NC];
+            int at[NC] = {};
+            for (int c = 0; c < NC; ++c) vv[c] = htv[c] + e * D2K, ii[c] = hti[c] + e * D2K;
+            for (int j = 0; j < D2K; ++j) {
+                int b = -1;
+                float bv = -INFINITY;
+                int bi = 0;
+                for (int c = 0; c < NC; ++c)
+                    if (at[c] < D2K) {
+                        const float v = vv[c][at[c]];
+                        const int t = ii[c][at[c]];
+                        if (b < 0 || v > bv || (v == bv && t < bi)) b = c, bv = v, bi = t;
+                    }
+                if (b < 0) {
+                    u[j] = -INFINITY, id[j] = -1;
+                } else {
+                    u[j] = bv, id[j] = bi, ++at[b];
+                }
             }
             const uint16_t* ar = A.data() + (size_t) prev * D2R;
             for (int r = 0; r < D2R; ++r) ag[r] = bf(ar[r]) * hgate[(size_t) e * D2R + r];
