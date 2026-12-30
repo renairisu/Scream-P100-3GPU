@@ -11,7 +11,6 @@ A **3-card Tesla P100 16 GB** engine workspace, forked from [Megla123/Scream-P10
 - **NUMA:** all three GPUs and their host threads are on **NUMA node 0**.
 - **Host:** Intel Xeon E5-2680 v4 (28 threads), **125 GiB RAM**; model files ~57 GiB on disk.
 - **Toolchain:** CUDA 12.9 (`sm_60`), `g++-13`, Linux. Performance below was measured at **125 W per card** (250 W max).
-- Machine-specific launchers `start.sh` / `start-250w.sh` are local and gitignored; repo entry points are `engine-m5n/build.sh` and `engine-m5n/serve/run_server.sh`.
 
 ## Models and engines compatibility
 
