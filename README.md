@@ -14,18 +14,19 @@ A **3-card Tesla P100 16 GB** engine workspace, forked from [Megla123/Scream-P10
 
 ## Models and engines compatibility
 
-| Engine | Model(s) | 3-card P100 | Writing | Reading | Context | RAM / VRAM notes |
-|---|---|---:|---|---|---|---|
-| **`m5n`** (`engine-m5n/`) | **Mistral 5 Nano** 95.2B MoE, MXFP4 | ✅ Working | **159–168 tok/s** code (warm MTP drafts); 107 tok/s first cold reply; 131 tok/s raw warm | **1,436 tok/s** (10k tokens, FP16); 924 tok/s FP32; 1,363 tok/s (20k server) | up to 1M | ~60 GiB free host RAM (measured ~58–62 GiB live); VRAM budget in `engine-m5n/README.md` |
-| **`mg`** (`engine-mg/`) | **Muse Glimmer 1.5** 30B dense, Q4_K | ✅ Working | **~60 tok/s** raw; **83–131 tok/s** with DFlash 2 drafts (server chat; 116 tok/s first reply) | **~360 tok/s** (3.6k tokens); 268–322 tok/s (118–882-token prompts/turns) | up to 1M (262k tested through server) | ~16 GiB free host RAM; ~5.1–7.4 GiB VRAM/card depending on context + 0.80 GiB drafter; Q4_K only (Q4_K_M has Q6_K); CPU vision default (GPU vision ~2.2 GiB fits on a card up to ~512k context) |
-| `q4e` (`engine-q4e/`) | Qwen4-35B-A3B | 🚧 Planned | TBD (3-card) | TBD (3-card) | 768k upstream | upstream two-card; port later |
-| `hy41` (`engine-hy41/`) | Hy4.1 flash 220B, INT4 + Engram | 🚧 Planned | TBD (3-card) | TBD (3-card) | 512k upstream | **Engram table lives on SSD, not RAM**; upstream two-card |
-| **`ds4`** (`engine-ds4/`) | **DeepSeek V4.1 Flash** 552B MoE IQ1_M (3-card); V4 Flash 284B stays two-card | ✅ Working (V4.1) | **74–88 tok/s** (server drafts, 15/15 stood) | **146 tok/s** cold / **244–254 tok/s** warm (300-token server prefill) | 8k tested here; 64k+ upstream | 115.1 GB page-locked host RAM (3 × 38.4 GB slices); Engram table on SSD; 25 % experts in VRAM; CPU VNNI optional |
-| `ink2` (`engine-inkling2/`) | Inkling 2 Mini 26B | 🚧 Planned | TBD (3-card) | TBD (3-card) | 256k/512k upstream | upstream two-card / one-card |
-| `strata-split-2` (`engine/`) | Qwen3.8-Flash-Next 125B / Edge0-145B | 🚧 Planned | TBD (3-card) | TBD (3-card) | 512k upstream | upstream two-card |
+| Engine | Model(s) | 3-card P100 | Writing raw | Writing MTP / draft | Reading | Context | RAM / VRAM notes |
+|---|---|---:|---|---|---|---|---|
+| **`m5n`** (`engine-m5n/`) | **Mistral 5 Nano** 95.2B MoE, MXFP4 | ✅ Working | **131 tok/s** warm (no drafts) | **159–168 tok/s** warm code (MTP); 107 tok/s first cold reply | **1,436 tok/s** (10k tokens, FP16); 924 tok/s FP32; 1,363 tok/s (20k server) | up to 1M | ~60 GiB free host RAM (measured ~58–62 GiB live); VRAM budget in `engine-m5n/README.md` |
+| **`mg`** (`engine-mg/`) | **Muse Glimmer 1.5** 30B dense, Q4_K | ✅ Working | **~60 tok/s** | **83–131 tok/s** with DFlash 2 drafts (server chat; 116 tok/s first reply) | **~360 tok/s** (3.6k tokens); 268–322 tok/s (118–882-token prompts/turns) | up to 1M (262k tested through server) | ~16 GiB free host RAM; ~5.1–7.4 GiB VRAM/card depending on context + 0.80 GiB drafter; Q4_K only (Q4_K_M has Q6_K); CPU vision default (GPU vision ~2.2 GiB fits on a card up to ~512k context) |
+| `q4e` (`engine-q4e/`) | Qwen4-35B-A3B | 🚧 Planned | TBD (3-card) | TBD (3-card) | TBD (3-card) | 768k upstream | upstream two-card; port later |
+| `hy41` (`engine-hy41/`) | Hy4.1 flash 220B, INT4 + Engram | 🚧 Planned | TBD (3-card) | TBD (3-card) | TBD (3-card) | 512k upstream | **Engram table lives on SSD, not RAM**; upstream two-card |
+| **`ds4`** (`engine-ds4/`) | **DeepSeek V4.1 Flash** 552B MoE IQ1_M (3-card); V4 Flash 284B stays two-card | ✅ Working (V4.1) | **23–38 tok/s*** | **74–88 tok/s** (server drafts; 15/15 stood on repeated prompt, DSpark head probe 1/1) | **146 tok/s** cold / **244–254 tok/s** warm (300-token server prefill) | 8k tested here; 64k+ upstream | 115.1 GB page-locked host RAM (3 × 38.4 GB slices); Engram table on SSD; 25 % experts in VRAM; CPU VNNI optional |
+| `ink2` (`engine-inkling2/`) | Inkling 2 Mini 26B | 🚧 Planned | TBD (3-card) | TBD (3-card) | TBD (3-card) | 256k/512k upstream | upstream two-card / one-card |
+| `strata-split-2` (`engine/`) | Qwen3.8-Flash-Next 125B / Edge0-145B | 🚧 Planned | TBD (3-card) | TBD (3-card) | TBD (3-card) | 512k upstream | upstream two-card |
 
 - Status key: ✅ 3-card engine working · 🚧 not yet ported (upstream engine stays two-card) · `TBD (3-card)` will be filled when each port is tested.
-- Future rows should include the model, split design, measured writing/reading speed, context limit, RAM/VRAM/SSD requirements, and status.
+- `*` ds4 raw writing was measured with CLI `--check` (cold expert misses plus per-layer check overhead; ~35 tok/s typical), not yet on a natural-prompt server-only run.
+- Future rows should include the model, split design, raw and MTP/draft writing speeds, reading speed, context limit, RAM/VRAM/SSD requirements, and status.
 
 ## 3-card engines
 
